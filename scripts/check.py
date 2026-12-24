@@ -46,9 +46,12 @@ def main() -> None:
     provided = [name for name in ("DATABASE_URL", "REDIS_URL") if os.environ.get(name)]
     if len(provided) == 1:
         sys.exit(f"Set both DATABASE_URL and REDIS_URL, or neither (only {provided[0]} is set).")
-    # Throwaway value for the checks; the application itself has no default.
+    # Throwaway values for the checks; the application itself has no default.
     os.environ.setdefault("DJANGO_SECRET_KEY", "check-only-secret-key")
     os.environ.setdefault("BOOKINGS_API_KEY", "check-only-bookings-key")
+    os.environ.setdefault("WHATSAPP_APP_SECRET", "check-only-app-secret")
+    os.environ.setdefault("WHATSAPP_VERIFY_TOKEN", "check-only-verify-token")
+    os.environ.setdefault("WHATSAPP_PHONE_NUMBER_ID", "000000000000001")
 
     if provided:
         run_checks()

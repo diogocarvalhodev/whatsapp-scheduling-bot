@@ -11,6 +11,9 @@ VALID = {
     "REDIS_URL": "redis://redis.invalid:6379/0",
     "DJANGO_SECRET_KEY": "test-only-secret-key",
     "BOOKINGS_API_KEY": "test-only-bookings-key",
+    "WHATSAPP_APP_SECRET": "test-only-app-secret",
+    "WHATSAPP_VERIFY_TOKEN": "test-only-verify-token",
+    "WHATSAPP_PHONE_NUMBER_ID": "000000000000001",
 }
 PRINT_SETTINGS = (
     "from config import settings as s;"

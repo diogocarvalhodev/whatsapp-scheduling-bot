@@ -4,9 +4,12 @@ x-app: &app
   environment:
     DATABASE_URL: postgresql://demo:demo_password@db:5432/scheduling
     REDIS_URL: redis://redis:6379/0
-    # Fictitious local value.
+    # Fictitious local values.
     DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY-local-demo-secret-key}
     BOOKINGS_API_KEY: ${BOOKINGS_API_KEY-local-demo-bookings-key}
+    WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET-local-demo-app-secret}
+    WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN-local-demo-verify-token}
+    WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID-000000000000001}
     DISPLAY_TIME_ZONE: ${DISPLAY_TIME_ZONE-America/Sao_Paulo}
 
 services:

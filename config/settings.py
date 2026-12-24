@@ -7,6 +7,9 @@ from config.env import flag, postgres_database, required
 
 SECRET_KEY = required("DJANGO_SECRET_KEY")
 BOOKINGS_API_KEY = required("BOOKINGS_API_KEY")
+WHATSAPP_APP_SECRET = required("WHATSAPP_APP_SECRET")
+WHATSAPP_VERIFY_TOKEN = required("WHATSAPP_VERIFY_TOKEN")
+WHATSAPP_PHONE_NUMBER_ID = required("WHATSAPP_PHONE_NUMBER_ID")
 DEBUG = flag("DJANGO_DEBUG")
 ALLOWED_HOSTS = [
     host.strip()
@@ -21,6 +24,8 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
 ]
+# Largest webhook body that Meta sends (3 MB).
+DATA_UPLOAD_MAX_MEMORY_SIZE = 3 * 1024 * 1024
 ROOT_URLCONF = "config.urls"
 WSGI_APPLICATION = "config.wsgi.application"
 

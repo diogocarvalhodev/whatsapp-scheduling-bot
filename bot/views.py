@@ -1,10 +1,21 @@
+import logging
+
 from django.conf import settings
-from django.http import HttpRequest, JsonResponse
+from django.core.exceptions import RequestDataTooBig
+from django.db import Error as DatabaseFailure
+from django.http import HttpRequest, HttpResponse, JsonResponse, UnreadablePostError
+from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_GET
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_http_methods
 
+from bot.inbox import save_messages
 from bot.models import Booking
+from bot.payload import parse_webhook
+from bot.signature import is_valid_signature
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 10
 MAX_PAGE_SIZE = 50
@@ -56,3 +67,46 @@ def bookings(request: HttpRequest) -> JsonResponse:
     return JsonResponse(
         {"items": items, "page": page, "page_size": page_size, "has_next": len(rows) > page_size}
     )
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def webhook(request: HttpRequest) -> HttpResponse:
+    if request.method == "GET":
+        return _verify_subscription(request)
+    return _receive_events(request)
+
+
+def _verify_subscription(request: HttpRequest) -> HttpResponse:
+    challenge = request.GET.get("hub.challenge", "")
+    valid_token = constant_time_compare(
+        request.GET.get("hub.verify_token", ""), settings.WHATSAPP_VERIFY_TOKEN
+    )
+    if not (valid_token and request.GET.get("hub.mode") == "subscribe" and challenge):
+        return HttpResponse(status=403)
+    return HttpResponse(challenge, content_type="text/plain; charset=utf-8")
+
+
+def _receive_events(request: HttpRequest) -> HttpResponse:
+    try:
+        # Django compares Content-Length with DATA_UPLOAD_MAX_MEMORY_SIZE before reading.
+        body = request.body
+    except RequestDataTooBig:
+        return HttpResponse(status=413)
+    except UnreadablePostError:
+        return HttpResponse(status=400)
+
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    if not is_valid_signature(body, signature, settings.WHATSAPP_APP_SECRET):
+        return HttpResponse(status=403)
+
+    parsed = parse_webhook(body, settings.WHATSAPP_PHONE_NUMBER_ID)
+    for code, count in parsed.discarded.items():
+        logger.warning("webhook_discarded code=%s count=%d", code.value, count)
+    try:
+        save_messages(parsed.messages, received_at=timezone.now())
+    except DatabaseFailure as error:
+        # The error text may quote the row, so only its type is logged.
+        logger.error("webhook_failed code=database_error type=%s", type(error).__name__)
+        return HttpResponse(status=503)
+    return HttpResponse(status=200)

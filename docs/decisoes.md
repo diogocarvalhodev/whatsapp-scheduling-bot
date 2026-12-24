@@ -47,3 +47,27 @@ O comando `python manage.py seed_demo` cria serviços, um recurso e horários fu
 Ele confere o deslocamento de cada horário antes de gravar. Em fusos como `Asia/Kathmandu`,
 que usa UTC+5:45, a grade UTC cai nos minutos 15 e 45 locais. Nesse caso o comando falha
 sem gravar dados, pois a grade local solicitada não cabe na grade UTC.
+
+## 6. Webhook: assinatura e resposta rápida
+
+A Meta assina cada POST com HMAC-SHA256 e o segredo do app. A assinatura é calculada sobre os
+bytes recebidos, antes de ler o JSON: decodificar e gerar o JSON de novo poderia mudar espaços
+ou escapes e, com eles, o resultado. A comparação leva tempo constante. Assinatura ausente,
+malformada ou errada recebe 403. Um corpo que declara mais de 3 MB recebe 413 sem ser lido.
+
+A requisição só grava as mensagens e responde 200 depois do commit. O processamento fica para
+depois, porque uma resposta lenta faria a Meta reenviar o evento.
+
+- **Repetição:** a restrição única de `message_id` ignora a mensagem repetida, sem consulta
+  prévia, mesmo com dois POSTs simultâneos. Os lotes inserem contatos e mensagens em ordem fixa,
+  para que um não trave o outro. A ordem de chegada dentro do lote fica em `received_at`, com um
+  microssegundo por posição.
+- **Falha do banco:** responde 503 sem nada gravado, e a Meta reenvia.
+- **Conteúdo que não serve:** com assinatura válida, responde 200 e registra só um código e a
+  quantidade. Um erro faria a Meta repetir o que nunca vai funcionar. Os ids são conferidos antes
+  de gravar: um valor que o PostgreSQL recusaria é descartado sem derrubar o lote.
+- **Privacidade:** o corpo e o texto não são gravados. Os logs não trazem telefone, texto,
+  assinatura nem o id da mensagem, que pode conter o telefone codificado. O texto dos erros do
+  banco também fica fora, pois pode citar a linha recusada.
+
+**Limite conhecido:** a Meta pode omitir o telefone. Essa mensagem é descartada com um código.
