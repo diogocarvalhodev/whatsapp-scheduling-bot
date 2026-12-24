@@ -68,7 +68,7 @@ def _check_list(value: Any) -> None:
     ids = []
     for item in rows:
         row = _object(item, "row", {"id", "title", "description"})
-        ids.append(_string(row.get("id"), "row.id", 200))
+        ids.append(_identifier(row.get("id"), "row.id", 200))
         _string(row.get("title"), "row.title", 24)
         if "description" in row:
             _string(row["description"], "row.description", 72)
@@ -83,7 +83,7 @@ def _check_buttons(value: Any) -> None:
         if button.get("type") != "reply":
             raise ContractError("button.type must be 'reply'")
         reply = _object(button.get("reply"), "button.reply", {"id", "title"})
-        ids.append(_string(reply.get("id"), "button.reply.id", 256))
+        ids.append(_identifier(reply.get("id"), "button.reply.id", 256))
         titles.append(_string(reply.get("title"), "button.reply.title", 20))
     _unique(ids, "button.reply.id")
     _unique(titles, "button.reply.title")
@@ -107,6 +107,13 @@ def _string(value: Any, name: str, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ContractError(f"{name} must have 1 to {limit} characters")
     return value
+
+
+def _identifier(value: Any, name: str, limit: int) -> str:
+    text = _string(value, name, limit)
+    if text != text.strip():
+        raise ContractError(f"{name} must not start or end with spaces")
+    return text
 
 
 def _unique(values: list[str], name: str) -> None:

@@ -1,6 +1,7 @@
 import ast
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
@@ -10,7 +11,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import pytest
 
 from bot import conversation_messages as messages
-from simulator.client import SimulatorApi
+from simulator.client import SimulatorApi, wait_for
 from simulator.contract import ContractError, check_message
 from simulator.server import Simulator
 
@@ -123,6 +124,8 @@ BUTTON = ["interactive", "action", "buttons", 0, "reply"]
         change(buttons(), ["interactive", "action", "buttons"], []),
         change(buttons(), [*BUTTON, "id"], "x" * 257),
         change(buttons(), [*BUTTON, "title"], "x" * 21),
+        change(buttons(), [*BUTTON, "id"], " option "),
+        change(listing(), [*ROW, "id"], "row "),
     ],
 )
 def test_refuses_what_breaks_the_contract(payload):
@@ -174,9 +177,14 @@ def test_programmed_failures_apply_once_and_only_to_their_contact(server):
 
 def test_delay_answers_late_with_the_message_already_kept(server):
     api = SimulatorApi(server.url)
-    api.add_fault(PHONE, "delay", seconds=0.3)
+    api.add_fault(PHONE, "delay", seconds=2)
 
-    assert post(server, text())[0] == 200
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(post, server, text())
+        assert wait_for(lambda: api.messages(PHONE), timeout=5)
+        with pytest.raises(TimeoutError):
+            answer.result(timeout=0.5)
+        assert answer.result(timeout=5)[0] == 200
     assert [item["outcome"] for item in api.messages(PHONE)] == ["delay"]
 
 
