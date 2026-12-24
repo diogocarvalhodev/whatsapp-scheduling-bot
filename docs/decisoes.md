@@ -177,6 +177,7 @@ de novas mensagens.
 O simulador da Meta usa só a biblioteca padrão, tem imagem própria e não importa nada de `bot/`.
 Ele confere o token, os campos e os limites a partir da documentação: se reaproveitasse o código
 do bot, um erro de contrato passaria nos dois lados. Um pedido fora do contrato recebe 400 e o
-motivo vai para o log, sem o conteúdo. As rotas `/_sim/...`, que programam falhas e mostram as
+motivo vai para o log, sem o conteúdo. Ele aceita só os
+campos que este bot usa, então recusa outros que a Meta aceita. As rotas `/_sim/...`, que programam falhas e mostram as
 mensagens, não têm autenticação; o Compose as publica só em loopback. No Compose, o endereço de
 envio é fixo no simulador, para o ambiente local nunca alcançar o provedor real.

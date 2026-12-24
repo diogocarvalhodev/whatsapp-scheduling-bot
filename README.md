@@ -18,6 +18,10 @@ docker compose exec simulator python -m simulator.chat
 No terminal, escreva qualquer coisa para começar, digite o número da opção para escolher e
 `/sair` para sair. Para conversar como outra pessoa, acrescente `--phone 5500000000002`.
 
+No Git Bash (mintty), se o Docker reclamar de TTY, use
+`winpty docker compose exec simulator python -m simulator.chat`. Se o simulador reiniciar, o
+histórico se perde e o chat precisa ser reaberto.
+
 Para ver as reservas, com o telefone mascarado (a chave é fictícia):
 
 ```sh
