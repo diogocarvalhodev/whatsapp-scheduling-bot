@@ -104,6 +104,7 @@ def test_only_selections_advance_and_every_interaction_refreshes_expiry(step, ki
         (STEPS[0], f"service:{TOKEN}:99"),
         (STEPS[1], f"slot:{TOKEN}:99"),
         (STEPS[2], f"confirm:{TOKEN}:3"),
+        (STEPS[2], f"confirm:old-demo:{SLOT.id}"),
         (STEPS[0], ""),
         (STEPS[1], f"slot:{TOKEN}:2:extra"),
         (STEPS[2], f"confirm:{TOKEN}:not-a-number"),
@@ -130,6 +131,52 @@ def test_expiration_uses_arrival_at_the_exact_boundary():
     expired = decide(current, f"service:{TOKEN}:1", at=deadline)
     assert expired.state.step == STEPS[0]
     assert rows(expired)[0]["id"] == "service:next-demo:1"
+
+
+@pytest.mark.parametrize(
+    ("current", "selection", "token"),
+    [
+        (None, None, "next-demo"),
+        (state(STEPS[0]), None, TOKEN),
+        (state(STEPS[2]), f"restart:{TOKEN}:{SLOT.id}", "next-demo"),
+    ],
+    ids=["start", "renew", "restart"],
+)
+def test_delayed_processing_leaves_the_service_menu_valid(current, selection, token):
+    processed_at = NOW + timedelta(minutes=40)
+    next_arrival = processed_at + timedelta(minutes=1)
+    options = replace(
+        OPTIONS, available_slots=(replace(LATER, starts_at=processed_at + timedelta(hours=1)),)
+    )
+    decision = decide(current, selection, options=options, now=processed_at)
+    assert decision.state.expires_at == processed_at + timedelta(minutes=30)
+    assert rows(decision)[0]["id"] == f"service:{token}:{SERVICE.id}"
+
+    following = decide(
+        decision.state, rows(decision)[0]["id"], options=options, at=next_arrival, now=next_arrival
+    )
+    assert following.state.step == STEPS[1]
+
+
+@pytest.mark.parametrize("selection", [None, f"restart:{TOKEN}:{SLOT.id}"])
+def test_renewal_or_restart_keeps_a_later_existing_deadline(selection):
+    current = replace(state(STEPS[2]), expires_at=NOW + timedelta(minutes=45))
+    assert decide(current, selection).state.expires_at == current.expires_at
+
+
+@pytest.mark.parametrize("selected_slot", [None, LATER], ids=["missing", "different"])
+def test_confirming_with_an_inconsistent_slot_returns_to_slot_selection(selected_slot):
+    decision = decide(
+        state(STEPS[2]),
+        f"confirm:{TOKEN}:{SLOT.id}",
+        options=replace(OPTIONS, selected_slot=selected_slot),
+    )
+    assert decision.action is None
+    assert decision.state.step == STEPS[1]
+    assert decision.state.service_id == SERVICE.id
+    assert decision.state.slot_id is None
+    assert [row["id"] for row in rows(decision)] == [f"slot:{TOKEN}:2", f"slot:{TOKEN}:3"]
+    assert "Essa opção não está disponível." in body(decision)
 
 
 def test_other_slot_and_restart_use_the_current_options():
@@ -226,3 +273,18 @@ def test_meta_limits_and_distinct_titles_for_slots_with_the_same_local_time():
         assert decision.response["type"] == "interactive"
         assert "to" not in decision.response
         assert json.loads(json.dumps(decision.response)) == decision.response
+
+
+def test_only_truncated_service_titles_have_descriptions_up_to_72_characters():
+    long_names = ("Sessão de prática longa A", "Sessão de prática longa B")
+    names = (*long_names, "Á" * 72, "Á" * 73, "B" * 24)
+    options = replace(
+        OPTIONS,
+        active_services=tuple(flow.ServiceOption(i, name) for i, name in enumerate(names, 1)),
+    )
+    first, second, exact, trimmed, short = rows(decide(options=options))
+    assert first["title"] == second["title"]
+    assert (first["description"], second["description"]) == long_names
+    assert exact["description"] == "Á" * 72
+    assert trimmed["description"] == "Á" * 71 + "…"
+    assert short == {"id": "service:next-demo:5", "title": "B" * 24}

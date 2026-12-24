@@ -1,11 +1,12 @@
 from collections import Counter
 from datetime import datetime, tzinfo
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 
 class Row(TypedDict):
     id: str
     title: str
+    description: NotRequired[str]
 
 
 class ReplyButton(TypedDict):
@@ -73,8 +74,16 @@ def _limit(value: str, length: int) -> str:
     return value if len(value) <= length else value[: length - 1] + "…"
 
 
-def service_title(name: str) -> str:
+def _service_name(name: str) -> str:
     return " ".join(name.split()) or "Serviço"
+
+
+def service_row(row_id: str, name: str) -> Row:
+    title = _service_name(name)
+    row: Row = {"id": row_id, "title": title}
+    if len(title) > 24:
+        row["description"] = _limit(title, 72)
+    return row
 
 
 def slot_titles(starts: list[datetime], zone: tzinfo) -> list[str]:
@@ -89,7 +98,7 @@ def slot_titles(starts: list[datetime], zone: tzinfo) -> list[str]:
 
 def _appointment(name: str, start: datetime, zone: tzinfo) -> str:
     date = start.astimezone(zone).strftime("%d/%m/%Y às %Hh%M")
-    return f"{_limit(service_title(name), 100)} em {date}"
+    return f"{_limit(_service_name(name), 100)} em {date}"
 
 
 def upcoming_booking(name: str, start: datetime, zone: tzinfo) -> str:
@@ -122,7 +131,7 @@ def menu(button: str, rows: list[Row], *parts: str) -> InteractiveMessage:
             "action": {
                 "button": _limit(button, 20),
                 "sections": [
-                    {"rows": [{"id": row["id"], "title": _limit(row["title"], 24)} for row in rows]}
+                    {"rows": [{**row, "title": _limit(row["title"], 24)} for row in rows]}
                 ],
             },
         },

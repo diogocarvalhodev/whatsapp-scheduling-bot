@@ -76,11 +76,11 @@ def _row(action: str, state: ConversationState, target: int, title: str) -> mess
     return {"id": _id(action, state, target), "title": title}
 
 
-def _new_state(received_at: datetime, generate_token: Callable[[], str]) -> ConversationState:
+def _new_state(expires_at: datetime, generate_token: Callable[[], str]) -> ConversationState:
     token = generate_token()
     if not _ID_TOKEN.fullmatch(token):
         raise ValueError("Conversation token must contain 1–64 URL-safe ASCII characters")
-    return ConversationState(ConversationStep.CHOOSING_SERVICE, token, received_at + _IDLE_TIMEOUT)
+    return ConversationState(ConversationStep.CHOOSING_SERVICE, token, expires_at)
 
 
 def _services(
@@ -89,7 +89,7 @@ def _services(
     if not options.active_services:
         return ConversationDecision(None, messages.text_message(prefix, messages.NO_SERVICES))
     rows = [
-        _row("service", state, service.id, messages.service_title(service.name))
+        messages.service_row(_id("service", state, service.id), service.name)
         for service in options.active_services[:_MENU_LIMIT]
     ]
     return ConversationDecision(
@@ -138,7 +138,7 @@ def _confirmation(
 
 
 def _start(
-    event: ConversationEvent, options: ConversationOptions, generate_token: Callable[[], str]
+    expires_at: datetime, options: ConversationOptions, generate_token: Callable[[], str]
 ) -> ConversationDecision:
     upcoming = options.next_booking
     prefix = (
@@ -148,7 +148,7 @@ def _start(
         if upcoming
         else ""
     )
-    return _services(_new_state(event.received_at, generate_token), options, prefix)
+    return _services(_new_state(expires_at, generate_token), options, prefix)
 
 
 def decide_conversation(
@@ -159,11 +159,14 @@ def decide_conversation(
     now: datetime,
     generate_token: Callable[[], str],
 ) -> ConversationDecision:
-    """Advance using the current options and the arrival time of the inbound event."""
+    """Check expiry at arrival and give each reply time from processing."""
+    expires_at = now + _IDLE_TIMEOUT
+    if state is not None:
+        expires_at = max(state.expires_at, expires_at)
     if state is None or event.received_at >= state.expires_at:
-        return _start(event, options, generate_token)
+        return _start(expires_at, options, generate_token)
 
-    state = replace(state, expires_at=max(state.expires_at, event.received_at + _IDLE_TIMEOUT))
+    state = replace(state, expires_at=expires_at)
     selection = event.selection_id if event.kind == InboundKind.SELECTION else ""
     hint = messages.INVALID_OPTION if event.kind == InboundKind.SELECTION else messages.TAP_OPTION
     if state.step == ConversationStep.CHOOSING_SERVICE:
@@ -196,7 +199,7 @@ def decide_conversation(
     if selection == _id("other", state, slot.id):
         return _slot_menu(state, _slots(options, now), options)
     if selection == _id("restart", state, slot.id):
-        return _start(event, options, generate_token)
+        return _start(expires_at, options, generate_token)
     return _confirmation(state, service, slot, options, hint)
 
 
