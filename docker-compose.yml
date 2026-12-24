@@ -1,0 +1,74 @@
+x-app: &app
+  build: .
+  image: whatsapp-scheduling-bot
+  environment:
+    DATABASE_URL: postgresql://demo:demo_password@db:5432/scheduling
+    REDIS_URL: redis://redis:6379/0
+    # Fictitious local value.
+    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY-local-demo-secret-key}
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: scheduling
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo_password
+    ports:
+      - target: 5432
+        host_ip: 127.0.0.1
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U demo -d scheduling"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  redis:
+    image: redis:8
+    ports:
+      - target: 6379
+        host_ip: 127.0.0.1
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  web:
+    <<: *app
+    command:
+      - sh
+      - -c
+      - python manage.py migrate --noinput && exec gunicorn config.wsgi:application --bind 0.0.0.0:8000
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8030:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  worker:
+    <<: *app
+    command: ["celery", "--app", "config", "worker", "--loglevel", "INFO", "--concurrency", "2"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery --app config inspect ping --destination celery@$$HOSTNAME"]
+      interval: 10s
+      timeout: 8s
+      retries: 6
+      start_period: 10s
+volumes:
+  postgres_data:
