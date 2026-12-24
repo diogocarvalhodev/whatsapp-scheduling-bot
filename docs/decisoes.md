@@ -115,9 +115,10 @@ processamento e banco fora do ar. O Celery não usa `retry` nem `acks_late`: com
 o comportamento também dependeria do `visibility_timeout` do Redis. O custo é a espera, de 30 a
 40 segundos mais a fila, nos casos de falha.
 
-Cada pedido de varredura vale por 60 segundos na fila. Sem prazo, eles se acumulariam enquanto não
-houvesse worker. Com um prazo igual ao intervalo, uma fila com mais de 10 segundos de atraso
-descartaria todas as varreduras. Com 60, até seis pedidos esperam juntos, o que não faz mal.
+Cada pedido de varredura vale por 60 segundos, então há até seis válidos ao mesmo tempo, o que não
+faz mal. Os vencidos ficam na fila até um worker os descartar sem executar. Assim, depois de um
+período sem worker, só os recentes consultam o banco. Com um prazo igual ao intervalo, uma fila com
+mais de 10 segundos de atraso descartaria todas as varreduras.
 
 Publicar de novo é seguro porque a tarefa recebe só o id do contato e consulta o que está
 pendente. Ela trava o contato e, em uma transação por mensagem, grava conversa, reserva, resposta

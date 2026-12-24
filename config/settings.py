@@ -68,6 +68,7 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_BROKER_TRANSPORT_OPTIONS = {"socket_connect_timeout": 2, "socket_timeout": 5}
 # Recovery belongs to the database: tasks have neither retry nor late acknowledgement.
 CELERY_BEAT_SCHEDULE = {
-    # Sweeps do not pile up without a worker, and a queue delayed for up to a minute keeps them.
+    # A queue delayed for up to a minute keeps its sweeps: at most six are valid at a time.
+    # Expired ones stay in Redis until a worker discards them without running.
     "sweep": {"task": "bot.sweep", "schedule": 10.0, "options": {"expires": 60}},
 }
