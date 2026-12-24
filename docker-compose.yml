@@ -11,7 +11,10 @@ x-app: &app
     WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN-local-demo-verify-token}
     WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID-000000000000001}
     WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN-local-demo-access-token}
-    META_API_BASE_URL: ${META_API_BASE_URL-http://simulator:8080}
+    # Always the local simulator: this environment never reaches the real provider.
+    META_API_BASE_URL: http://simulator:8080
+    # "web" is the name the simulator uses to deliver webhooks.
+    DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,web
     DISPLAY_TIME_ZONE: ${DISPLAY_TIME_ZONE-America/Sao_Paulo}
 
 services:
@@ -54,14 +57,15 @@ services:
     command:
       - sh
       - -c
-      - python manage.py migrate --noinput && exec gunicorn config.wsgi:application --bind 0.0.0.0:8000
+      - python manage.py migrate --noinput && python manage.py seed_demo && exec gunicorn config.wsgi:application --bind 0.0.0.0:8000
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8030:8000"
+      # An empty WEB_PORT picks a free port.
+      - "127.0.0.1:${WEB_PORT-8030}:8000"
     healthcheck:
       test:
         - CMD
@@ -78,6 +82,10 @@ services:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+      simulator:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "celery --app config inspect ping --destination celery@$$HOSTNAME"]
@@ -100,5 +108,29 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      web:
+        condition: service_healthy
+  # Fake of the provider, plus the terminal client (python -m simulator.chat).
+  simulator:
+    build: ./simulator
+    image: whatsapp-scheduling-bot-simulator
+    environment:
+      WEBHOOK_URL: http://web:8000/webhook
+      # The same fictitious values as the application.
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET-local-demo-app-secret}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID-000000000000001}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN-local-demo-access-token}
+    ports:
+      - target: 8080
+        host_ip: 127.0.0.1
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=2).close()"
+      interval: 2s
+      timeout: 3s
+      retries: 15
 volumes:
   postgres_data:
