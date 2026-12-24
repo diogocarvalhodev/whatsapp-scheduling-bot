@@ -19,6 +19,7 @@ def test_database_sweep_is_the_only_recovery() -> None:
 
     assert entry["schedule"] == 10
     assert entry["task"] == sweep.name
+    assert entry["options"] == {"expires": 60}
     for task in (process_contact, sweep):
         assert task.acks_late is False
 
