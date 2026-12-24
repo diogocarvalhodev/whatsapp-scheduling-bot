@@ -1,0 +1,52 @@
+[project]
+name = "whatsapp-scheduling-bot"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "celery[redis]==5.7.0",
+    "django==5.2.20",
+    "gunicorn==27.0.1",
+    "psycopg[binary]==3.3.10",
+]
+
+[dependency-groups]
+dev = [
+    "django-stubs==5.2.9",
+    "mypy==1.17.1",
+    "pytest==8.4.1",
+    "pytest-django==4.14.0",
+    "ruff==0.12.10",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["bot/migrations"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["mypy_django_plugin.main"]
+
+[[tool.mypy.overrides]]
+module = ["celery", "celery.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Celery ships no type hints, so its task decorator is untyped.
+module = ["bot.tasks"]
+disallow_untyped_decorators = false
+
+[tool.django-stubs]
+django_settings_module = "config.settings"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+DJANGO_SETTINGS_MODULE = "config.settings"
