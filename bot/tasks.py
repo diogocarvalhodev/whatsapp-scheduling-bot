@@ -27,8 +27,12 @@ def sweep() -> None:
     ):
         try:
             run()
-        except Exception:
-            logger.error("sweep_failed code=sweep_interrupted direction=%s", direction)
+        except Exception as error:
+            logger.error(
+                "sweep_failed code=sweep_interrupted direction=%s type=%s",
+                direction,
+                type(error).__name__,
+            )
 
 
 @shared_task(name=SEND_CONTACT)

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -17,6 +17,7 @@ from django.conf import settings
 from bot.models import OutboundError, OutboundStatus
 
 SEND_TIMEOUT_SECONDS = 10.0
+CONNECT_TIMEOUT_SECONDS = 5.0
 MAX_RESPONSE_BYTES = 16 * 1024
 MAX_RETRY_AFTER = timedelta(minutes=5)
 
@@ -43,16 +44,33 @@ async def _send(recipient: str, payload: dict[str, object], lease_deadline: floa
     loop = asyncio.get_running_loop()
     # A stalled claim may have used up part or all of the lease before the HTTP step starts.
     remaining = min(SEND_TIMEOUT_SECONDS, lease_deadline - monotonic())
-    deadline = loop.time() + remaining
+    if remaining <= 0:
+        return SendResult(OutboundStatus.UNCERTAIN, OutboundError.SEND_TIMEOUT)
+
+    now = loop.time()
+    deadline = now + remaining
+    connect_deadline = min(deadline, now + CONNECT_TIMEOUT_SECONDS)
+    limit = asyncio.timeout_at(connect_deadline)
+    started = False
+
+    async def trace(event: str, _: dict[str, object]) -> None:
+        # This HTTP/1.1 event runs after DNS, TCP and TLS and before any headers are written.
+        nonlocal started
+        if event == "http11.send_request_headers.started":
+            if loop.time() >= connect_deadline:
+                raise TimeoutError
+            started = True
+            limit.reschedule(deadline)
+
     try:
-        if remaining <= 0:
-            raise TimeoutError
-        async with asyncio.timeout_at(deadline):
-            result = await _request(recipient, payload)
+        async with limit:
+            result = await _request(recipient, payload, trace)
         if loop.time() >= deadline:
             raise TimeoutError
         return result
     except TimeoutError:
+        if not started:
+            return SendResult(OutboundStatus.PENDING, OutboundError.CONNECTION_NOT_OPENED)
         return SendResult(OutboundStatus.UNCERTAIN, OutboundError.SEND_TIMEOUT)
     except httpx.ConnectError:
         # Direct transport failed during DNS, TCP or TLS, before sending the POST.
@@ -61,7 +79,11 @@ async def _send(recipient: str, payload: dict[str, object], lease_deadline: floa
         return SendResult(OutboundStatus.UNCERTAIN, OutboundError.CONNECTION_LOST)
 
 
-async def _request(recipient: str, payload: dict[str, object]) -> SendResult:
+async def _request(
+    recipient: str,
+    payload: dict[str, object],
+    trace: Callable[[str, dict[str, object]], Awaitable[None]],
+) -> SendResult:
     phone_id = quote(settings.WHATSAPP_PHONE_NUMBER_ID, safe="")
     url = f"{settings.META_API_BASE_URL.rstrip('/')}/{phone_id}/messages"
     headers = {
@@ -70,7 +92,13 @@ async def _request(recipient: str, payload: dict[str, object]) -> SendResult:
     }
     async with (
         httpx.AsyncClient(timeout=None, trust_env=False, follow_redirects=False) as client,
-        client.stream("POST", url, headers=headers, json={**payload, "to": recipient}) as response,
+        client.stream(
+            "POST",
+            url,
+            headers=headers,
+            json={**payload, "to": recipient},
+            extensions={"trace": trace},
+        ) as response,
     ):
         status = response.status_code
         if status == 429:

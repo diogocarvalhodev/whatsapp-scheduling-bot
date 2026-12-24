@@ -7,6 +7,7 @@ from uuid import uuid4
 from django.conf import settings
 from django.db import Error as DatabaseFailure
 from django.db import connection, transaction
+from django.db.models.functions import Now
 from django.utils import timezone
 
 from bot.booking import available_slots, reserve_slot
@@ -130,7 +131,7 @@ def _apply(contact: Contact, message: InboundMessage, *, now: datetime) -> None:
         logical_key=f"reply:{message.pk}",
         contact=contact,
         payload=decision.response,
-        next_attempt_at=now,
+        next_attempt_at=Now(),
     )
     message.status = InboundStatus.PROCESSED
     message.processed_at = now

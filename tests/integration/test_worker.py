@@ -17,6 +17,7 @@ from django.test import Client
 from django.utils import timezone
 from redis import Redis
 
+from bot import outbox
 from bot.conversation_messages import text_message
 from bot.models import Contact, InboundMessage, OutboundMessage, Service
 from bot.tasks import ping, send_contact, sweep
@@ -178,7 +179,7 @@ def test_worker_killed_after_post_never_repeats_it(
             contact=contact,
             logical_key=key,
             payload=text_message(key),
-            next_attempt_at=timezone.now(),
+            next_attempt_at=outbox._database_now() - timedelta(seconds=1),
         )
         for key in ("first", "second")
     ]
@@ -218,7 +219,7 @@ def test_worker_killed_after_post_never_repeats_it(
 
     sweep()
     assert publications == []
-    OutboundMessage.objects.filter(pk=first.pk).update(lease_until=timezone.now())
+    OutboundMessage.objects.filter(pk=first.pk).update(lease_until=outbox._database_now())
     send(sweep)
     send(sweep)
     worker.wait_for(lambda: OutboundMessage.objects.filter(pk=second.pk, status="sent").exists())

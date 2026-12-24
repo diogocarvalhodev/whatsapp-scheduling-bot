@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from email.utils import format_datetime
 from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -46,7 +47,7 @@ def create_reply(content=CONTENT, *, contact=None):
         contact=contact or Contact.objects.create(wa_id=PHONE),
         payload=text_message(content),
         logical_key=uuid4().hex,
-        next_attempt_at=timezone.now(),
+        next_attempt_at=outbox._database_now() - timedelta(seconds=1),
     )
 
 
@@ -113,7 +114,8 @@ def test_connection_failure_after_or_before_request(server, settings, failure):
 
 
 def test_total_timeout_with_body_bytes_arriving_continuously(server, monkeypatch):
-    monkeypatch.setattr(meta, "SEND_TIMEOUT_SECONDS", 1.2)
+    monkeypatch.setattr(meta, "CONNECT_TIMEOUT_SECONDS", 2.0, raising=False)
+    monkeypatch.setattr(meta, "SEND_TIMEOUT_SECONDS", 2.5)
 
     def drip(handler):
         handler.send_response(200)
@@ -130,13 +132,14 @@ def test_total_timeout_with_body_bytes_arriving_continuously(server, monkeypatch
     message = create_reply()
     start = time.monotonic()
     tasks.send_contact(message.contact_id)
-    assert time.monotonic() - start < 3
+    assert 2.5 <= time.monotonic() - start < 4
     message.refresh_from_db()
     assert (message.status, message.error, len(server.requests)) == ("uncertain", "send_timeout", 1)
 
 
-def test_total_timeout_during_dns(server, settings, monkeypatch):
-    monkeypatch.setattr(meta, "SEND_TIMEOUT_SECONDS", 1.0)
+def test_connection_timeout_during_dns(server, settings, monkeypatch):
+    monkeypatch.setattr(meta, "CONNECT_TIMEOUT_SECONDS", 2.0, raising=False)
+    monkeypatch.setattr(meta, "SEND_TIMEOUT_SECONDS", 4.0)
     settings.META_API_BASE_URL = f"http://simulator.test:{server.server_port}"
     resolve = socket.getaddrinfo
     entered, release, finished = Event(), Event(), Event()
@@ -146,7 +149,7 @@ def test_total_timeout_during_dns(server, settings, monkeypatch):
             return resolve(host, *args, **kwargs)
         entered.set()
         try:
-            assert release.wait(5)
+            assert release.wait(7)
             return resolve("127.0.0.1", *args, **kwargs)
         finally:
             finished.set()
@@ -157,12 +160,65 @@ def test_total_timeout_during_dns(server, settings, monkeypatch):
         start = time.monotonic()
         tasks.send_contact(message.contact_id)
         assert entered.is_set() and not finished.is_set()
-        assert time.monotonic() - start < 3
+        elapsed = time.monotonic() - start
     finally:
         release.set()
         assert finished.wait(5)
     message.refresh_from_db()
-    assert (message.status, message.error, len(server.requests)) == ("uncertain", "send_timeout", 0)
+    assert (message.status, message.error, len(server.requests)) == (
+        "pending",
+        "connection_not_opened",
+        0,
+    )
+    assert elapsed < 3.5
+
+
+def test_connection_timeout_during_tls(settings, monkeypatch):
+    monkeypatch.setattr(meta, "CONNECT_TIMEOUT_SECONDS", 2.5, raising=False)
+    monkeypatch.setattr(meta, "SEND_TIMEOUT_SECONDS", 5.0)
+    release = Event()
+    message = create_reply()
+    resolve = socket.getaddrinfo
+
+    def slow_dns(host, *args, **kwargs):
+        if host in ("simulator.test", b"simulator.test"):
+            # A fresh TLS budget would wait this extra second past the connection deadline.
+            time.sleep(1)
+            host = "127.0.0.1"
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_dns)
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        settings.META_API_BASE_URL = f"https://simulator.test:{listener.getsockname()[1]}"
+
+        def read_client_hello():
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(5)
+                first_byte = peer.recv(1)
+                assert release.wait(7)
+                return first_byte
+
+        hello = executor.submit(read_client_hello)
+        try:
+            start = time.monotonic()
+            tasks.send_contact(message.contact_id)
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+        assert hello.result(timeout=6) == b"\x16"  # TLS handshake record.
+
+    message.refresh_from_db()
+    assert (message.status, message.error, message.attempts) == (
+        "pending",
+        "connection_not_opened",
+        1,
+    )
+    assert elapsed < 3.4
 
 
 def run_sender(contact_id):
@@ -194,7 +250,9 @@ def test_two_workers_preserve_order_across_a_retry(server, publications):
             # while the HTTP response is blocked.
             first.refresh_from_db()
             assert first.status == "sending"
-            assert timedelta(seconds=20) < first.lease_until - timezone.now() <= outbox.LEASE
+            assert (
+                timedelta(seconds=20) < first.lease_until - outbox._database_now() <= outbox.LEASE
+            )
             executor.submit(run_sender, first.contact_id).result(timeout=5)
             assert len(server.requests) == 1
         finally:
@@ -207,7 +265,7 @@ def test_two_workers_preserve_order_across_a_retry(server, publications):
     assert len(server.requests) == 1
     first.refresh_from_db()
     assert first.status == "pending"
-    OutboundMessage.objects.filter(pk=first.pk).update(next_attempt_at=timezone.now())
+    OutboundMessage.objects.filter(pk=first.pk).update(next_attempt_at=outbox._database_now())
     tasks.sweep()
     tasks.sweep()
     assert publications == [(SEND_CONTACT, first.contact_id)] * 2
@@ -230,15 +288,17 @@ def test_retry_disposition_and_delays(server):
         [("1", 10), ("malformed", 20), ("", 40), ("", 80), ("", None)], start=1
     ):
         server.reply = lambda handler, header=header: handler.respond(429, Retry_After=header)
-        before = timezone.now()
+        before = outbox._database_now()
         tasks.send_contact(first.contact_id)
         first.refresh_from_db()
         assert first.attempts == attempt
         if delay is not None:
             assert first.status == "pending"
             interval = timedelta(seconds=delay)
-            assert before + interval <= first.next_attempt_at <= timezone.now() + interval
-            OutboundMessage.objects.filter(pk=first.pk).update(next_attempt_at=timezone.now())
+            assert before + interval <= first.next_attempt_at <= outbox._database_now() + interval
+            OutboundMessage.objects.filter(pk=first.pk).update(
+                next_attempt_at=outbox._database_now()
+            )
     assert first.status == "failed"
     second.refresh_from_db()
     assert second.attempts == 1  # The fifth failure releases the next reply.
@@ -248,7 +308,7 @@ def test_retry_disposition_and_delays(server):
 @pytest.mark.parametrize("header", ["90", "date", "90000000"])
 def test_retry_after_overrides_backoff_up_to_five_minutes(server, header):
     message = create_reply()
-    before = timezone.now()
+    before = outbox._database_now()
     date = (before + timedelta(seconds=90)).replace(microsecond=0)
     server.reply = lambda handler: handler.respond(
         429, Retry_After=format_datetime(date, usegmt=True) if header == "date" else header
@@ -259,14 +319,14 @@ def test_retry_after_overrides_backoff_up_to_five_minutes(server, header):
     if header == "date":
         assert message.next_attempt_at == date
     else:
-        assert before + delay <= message.next_attempt_at <= timezone.now() + delay
+        assert before + delay <= message.next_attempt_at <= outbox._database_now() + delay
 
 
 @pytest.mark.parametrize("changed", [True, False])
 def test_stale_result_is_discarded(caplog, changed):
     message = create_reply()
     claim = outbox._claim(message.contact_id)
-    updates = {"claim_token": uuid4()} if changed else {"lease_until": timezone.now()}
+    updates = {"claim_token": uuid4()} if changed else {"lease_until": outbox._database_now()}
     OutboundMessage.objects.filter(pk=message.pk).update(**updates)
     result = meta.SendResult(meta.OutboundStatus.SENT, provider_id=CONTENT)
     assert not outbox._finish(message.contact_id, claim, result)
@@ -323,7 +383,7 @@ def test_claim_that_expires_before_the_http_step_never_sends(server, monkeypatch
     )
 
 
-def test_publish_only_after_processing_commits(publications):
+def test_publish_only_after_processing_commits(publications, monkeypatch):
     contact = Contact.objects.create(wa_id=PHONE)
     inbound = InboundMessage.objects.create(
         contact=contact,
@@ -338,10 +398,14 @@ def test_publish_only_after_processing_commits(publications):
     assert not OutboundMessage.objects.exists()
     inbound.refresh_from_db()
     assert inbound.status == "pending" and publications == []
+    before = outbox._database_now()
+    host_now = before + timedelta(minutes=5)
+    monkeypatch.setattr(processing, "timezone", SimpleNamespace(now=lambda: host_now))
     with transaction.atomic():
         processing.process_contact(contact.pk)
         assert publications == []
     assert publications == [(SEND_CONTACT, contact.pk)]
+    assert before <= OutboundMessage.objects.get().next_attempt_at <= outbox._database_now()
 
 
 @pytest.mark.parametrize("failing", ["inbound", "outbound"])
@@ -357,7 +421,7 @@ def test_sweeps_are_isolated(monkeypatch, caplog, failing):
     monkeypatch.setattr(outbox, "sweep_outbound", lambda: sweep("outbound"))
     tasks.sweep()
     assert called == ["inbound", "outbound"]
-    assert f"code=sweep_interrupted direction={failing}" in caplog.text
+    assert f"code=sweep_interrupted direction={failing} type=RuntimeError" in caplog.text
     assert all(value not in caplog.text for value in MARKERS)
 
 
@@ -372,4 +436,5 @@ def test_unexpected_send_error_never_reaches_celery(monkeypatch, caplog):
     message.refresh_from_db()
     assert message.status == "sending"
     assert "code=send_interrupted" in caplog.text
+    assert "type=RuntimeError" in caplog.text
     assert all(value not in caplog.text for value in MARKERS)

@@ -11,6 +11,13 @@ def required(name: str) -> str:
     return value
 
 
+def bearer_token(name: str) -> str:
+    value = required(name)
+    if not value.isascii() or not value.isprintable() or " " in value or os.environ[name] != value:
+        raise ImproperlyConfigured(f"{name} must contain only visible ASCII characters")
+    return value
+
+
 def flag(name: str) -> bool:
     value = os.environ.get(name, "false").strip().lower()
     if value not in ("true", "false"):

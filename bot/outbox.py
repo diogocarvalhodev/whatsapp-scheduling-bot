@@ -35,9 +35,13 @@ def send_contact(contact_id: int) -> None:
             result = meta.send(claim.recipient, claim.payload, lease_deadline=claim.lease_deadline)
             if not _finish(contact_id, claim, result):
                 break
-    except Exception:
+    except Exception as error:
         # Celery must never receive an exception that quotes a request, response or row.
-        logger.error("outbound_interrupted code=send_interrupted contact=%d", contact_id)
+        logger.error(
+            "outbound_interrupted code=send_interrupted contact=%d type=%s",
+            contact_id,
+            type(error).__name__,
+        )
 
 
 def sweep_outbound() -> None:

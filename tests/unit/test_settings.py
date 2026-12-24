@@ -96,6 +96,16 @@ def test_invalid_meta_base_url_is_not_echoed(url: str) -> None:
     assert "hidden" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    "token", ["hidden café", "hiddené", "hidden token", "hidden\ntoken", "hidden\x7f", " hidden"]
+)
+def test_invalid_access_token_is_not_echoed(token: str) -> None:
+    result = python("import config.settings", VALID | {"WHATSAPP_ACCESS_TOKEN": token})
+    assert result.returncode != 0
+    assert "WHATSAPP_ACCESS_TOKEN must contain only visible ASCII characters" in result.stderr
+    assert "hidden" not in result.stderr
+
+
 def test_invalid_debug_flag() -> None:
     result = python("import config.settings", VALID | {"DJANGO_DEBUG": "yes"})
 
