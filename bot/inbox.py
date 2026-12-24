@@ -1,10 +1,12 @@
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from functools import partial
 
 from django.db import connection, transaction
 
 from bot.models import Contact, InboundStatus
 from bot.payload import IncomingMessage
+from bot.queue import PROCESS_CONTACT, publish_within_deadline
 
 # The ORM cannot tell which rows ON CONFLICT DO NOTHING inserted; RETURNING can.
 _INSERT_MESSAGES = """
@@ -21,7 +23,10 @@ _INSERT_MESSAGES = """
 
 
 def save_messages(messages: Sequence[IncomingMessage], *, received_at: datetime) -> list[int]:
-    """Save each message once and return the ids of the contacts that got a new one."""
+    """Save each message once and return the ids of the contacts that got a new one.
+
+    Those contacts are published after the commit, so a task never looks for an unsaved row.
+    """
     if not messages:
         return []
     # Every batch inserts in the same order, so concurrent batches cannot deadlock.
@@ -52,4 +57,9 @@ def save_messages(messages: Sequence[IncomingMessage], *, received_at: datetime)
                     [moment for _, moment in rows],
                 ],
             )
-            return sorted({contact_id for (contact_id,) in cursor.fetchall()})
+            contact_ids = sorted({contact_id for (contact_id,) in cursor.fetchall()})
+        # The messages are already safe: a failure here must not turn the answer into an error.
+        transaction.on_commit(
+            partial(publish_within_deadline, PROCESS_CONTACT, contact_ids), robust=True
+        )
+        return contact_ids
