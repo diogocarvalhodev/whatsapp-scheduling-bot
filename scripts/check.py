@@ -36,7 +36,7 @@ def published_port(project: str, service: str, port: int) -> str:
 def run_checks() -> None:
     check("ruff", "check", "--quiet")
     check("ruff", "format", "--check", "--quiet")
-    check("mypy", "--no-error-summary", "bot", "config", "scripts", "manage.py")
+    check("mypy", "--no-error-summary", "bot", "config", "scripts", "simulator", "manage.py")
     manage("check")
     manage("makemigrations", "--check", "--dry-run")
     check("pytest", "-q")

@@ -11,3 +11,4 @@
 *.sqlite
 output*
 pytest-cache-files-*/
+simulator
