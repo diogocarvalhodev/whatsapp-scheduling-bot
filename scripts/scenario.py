@@ -137,6 +137,19 @@ def outbound_statuses(phone: str) -> list[str]:
     )
 
 
+def message_id(body: bytes) -> str:
+    return str(json.loads(body)["entry"][0]["changes"][0]["value"]["messages"][0]["id"])
+
+
+def effects(wanted: str) -> list[str]:
+    """One "status|replies" line per stored inbound message with this id."""
+    return rows(
+        "SELECT i.status, count(o.id) FROM bot_inboundmessage i "
+        "LEFT JOIN bot_outboundmessage o ON o.logical_key = 'reply:' || i.id::text "
+        f"WHERE i.message_id = '{wanted}' GROUP BY i.id"
+    )
+
+
 def terminal_client(web: str) -> None:
     before = len(bookings(web))
     # A greeting, the first service, the fifth slot, the confirm button and the exit command.
@@ -176,10 +189,17 @@ def repeated_delivery(phone: Phone) -> None:
     phone.deliver(body)
     phone.deliver(body)
     phone.reply()
-    # Replies leave in order, so a second answer to the first message would arrive before this one.
-    phone.say("outra")
-    expect("Toque em uma opção" in body_text(phone.reply()), "unexpected second reply")
-    expect(phone.received() == 2, "the repeated message was answered twice")
+    control = phone.webhook.text(phone.number, "outra")
+    phone.deliver(control)
+    phone.reply()
+    processed = wait_for(
+        lambda: effects(message_id(control)) == ["processed|1"], REPLY_TIMEOUT, interval=1
+    )
+    expect(processed, "the control message was not processed")
+    found = effects(message_id(body))
+    expect(found == ["processed|1"], f"effects of the repeated message: {found}")
+    replies = outbound_statuses(phone.number)
+    expect(len(replies) == 2, f"expected two replies for two messages, found {len(replies)}")
 
 
 def same_slot(web: str, first: Phone, second: Phone) -> None:
@@ -202,8 +222,10 @@ def rate_limited(phone: Phone) -> None:
     phone.simulator.add_fault(phone.number, "429")
     phone.say()
     phone.reply(RETRY_TIMEOUT)
-    outcomes = [item["outcome"] for item in phone.simulator.attempts(phone.number)]
+    attempts = phone.simulator.attempts(phone.number)
+    outcomes = [item["outcome"] for item in attempts]
     expect(outcomes == ["429", "accepted"], f"attempts after 429: {outcomes}")
+    expect(attempts[0]["payload"] == attempts[1]["payload"], "a different reply was sent again")
 
 
 def dropped_after_accepting(phone: Phone) -> None:
@@ -223,14 +245,32 @@ def dropped_after_accepting(phone: Phone) -> None:
     expect(statuses, "the dropped reply is not marked uncertain")
 
 
+def publication_failed() -> bool:
+    log = compose("logs", "--no-color", "web")
+    return "publish_failed code=broker_unavailable task=bot.process_contact" in log
+
+
 def without_redis(phone: Phone) -> None:
+    body = phone.webhook.text(phone.number, "oi")
+    wanted = message_id(body)
     compose("stop", "redis")
     try:
-        phone.say()
-        expect(not phone.simulator.attempts(phone.number), "replied while Redis was down")
+        phone.deliver(body)
+        # Once the publication has failed for good, only the sweep can deliver this message.
+        stranded = wait_for(
+            lambda: effects(wanted) == ["pending|0"] and publication_failed(),
+            REPLY_TIMEOUT,
+            interval=1,
+        )
+        expect(stranded, "the message was not left pending after a failed publication")
+        running = compose("ps", "--status", "running", "--services").split()
+        expect("redis" not in running, "Redis came back too early")
+        expect(effects(wanted) == ["pending|0"], "the message was processed without Redis")
     finally:
         compose("start", "redis")
     phone.reply(RECOVERY_TIMEOUT)
+    recovered = wait_for(lambda: effects(wanted) == ["processed|1"], REPLY_TIMEOUT, interval=1)
+    expect(recovered, "the stored message did not get exactly one reply")
     expect(phone.received() == 1, "expected one reply after Redis came back")
 
 
@@ -259,9 +299,30 @@ def run() -> None:
     expect(not simulator.rejected(), f"the simulator refused requests: {simulator.rejected()}")
 
 
+def show_logs() -> None:
+    try:
+        print(compose("logs", "--no-color", "--tail", "50", check=False), file=sys.stderr)
+    except Exception as error:
+        print(f"could not read the logs: {error}", file=sys.stderr)
+
+
+def remove_services() -> bool:
+    arguments = ("down", "--volumes", "--remove-orphans")
+    try:
+        compose(*arguments)
+    except Exception as error:
+        command = " ".join(("docker", "compose", "--project-name", PROJECT, *arguments))
+        print(
+            f"CLEANUP FAILED for project {PROJECT}: {error}\nRemove it by hand: {command}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def main() -> None:
     print(f"project {PROJECT}: building images", flush=True)
-    passed = False
+    passed = removed = False
     try:
         compose("build", timeout=900)
         started = time.monotonic()
@@ -274,9 +335,13 @@ def main() -> None:
         print(f"FAILED  {failure}", file=sys.stderr)
         sys.exit(1)
     finally:
-        if not passed:
-            print(compose("logs", "--no-color", "--tail", "50", check=False), file=sys.stderr)
-        compose("down", "--volumes", "--remove-orphans", check=passed)
+        try:
+            if not passed:
+                show_logs()
+        finally:
+            removed = remove_services()
+    if not removed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
