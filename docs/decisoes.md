@@ -171,3 +171,12 @@ respostas 2xx, o cliente aceita até 16 KiB e usa mais um byte para detectar exc
 
 Entrada e saída compartilham os slots do worker. Um provedor lento pode atrasar o processamento
 de novas mensagens.
+
+## 10. Simulador separado da aplicação
+
+O simulador da Meta usa só a biblioteca padrão, tem imagem própria e não importa nada de `bot/`.
+Ele confere o token, os campos e os limites a partir da documentação: se reaproveitasse o código
+do bot, um erro de contrato passaria nos dois lados. Um pedido fora do contrato recebe 400 e o
+motivo vai para o log, sem o conteúdo. As rotas `/_sim/...`, que programam falhas e mostram as
+mensagens, não têm autenticação; o Compose as publica só em loopback. No Compose, o endereço de
+envio é fixo no simulador, para o ambiente local nunca alcançar o provedor real.

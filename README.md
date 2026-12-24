@@ -2,18 +2,45 @@
 
 Agendamento por mensagens do WhatsApp, com webhook assinado, fila e reserva sem conflito.
 
-> Em construção. Por enquanto há só o esqueleto: `GET /health`, uma tarefa de teste no worker e
-> o ambiente de verificação. O webhook, a conversa, as reservas e o envio ainda não existem.
+> Em construção: o fluxo funciona de ponta a ponta contra um simulador local. O envio nunca foi
+> exercitado contra a Meta real.
 
 ## Como testar
 
-Requer Docker.
+Requer Docker. Não precisa de conta na Meta nem de Python. Os comandos valem em Bash e em
+PowerShell.
 
 ```sh
 docker compose up --build --wait
-curl http://127.0.0.1:8030/health
-docker compose down
+docker compose exec simulator python -m simulator.chat
 ```
+
+No terminal, escreva qualquer coisa para começar, digite o número da opção para escolher e
+`/sair` para sair. Para conversar como outra pessoa, acrescente `--phone 5500000000002`.
+
+Para ver as reservas, com o telefone mascarado (a chave é fictícia):
+
+```sh
+docker compose exec web python -c "from urllib.request import Request,urlopen; print(urlopen(Request('http://127.0.0.1:8000/bookings', headers={'X-API-Key': 'local-demo-bookings-key'})).read().decode())"
+```
+
+Para encerrar e apagar os dados:
+
+```sh
+docker compose down --volumes
+```
+
+## Cenário automatizado
+
+Requer Docker, [uv](https://docs.astral.sh/uv/) e Make.
+
+```sh
+make scenario
+```
+
+Sobe o ambiente com um nome de projeto próprio, verifica o agendamento, a mensagem repetida, a
+disputa pelo mesmo horário, o 429, a queda depois do envio aceito e o Redis desligado, e remove o
+que subiu. Leva cerca de 2 minutos com as imagens prontas.
 
 ## Testes
 
