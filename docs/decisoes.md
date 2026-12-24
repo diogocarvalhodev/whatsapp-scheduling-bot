@@ -19,10 +19,16 @@ está no PostgreSQL; o Redis apenas avisa um worker. Perder o Redis atrasa a res
 perde a mensagem.
 
 O webhook publica depois do commit, para que a tarefa nunca procure uma linha ainda não gravada.
-A publicação não tenta de novo e a requisição espera por ela no máximo 1 segundo. O prazo fica
+A publicação abre a conexão uma só vez: além de `task_publish_retry=False`, é preciso
+`max_retries=0` nessa conexão, pois o Kombu repete a abertura por conta própria. O worker continua
+reconectando. A requisição espera pela publicação no máximo 1 segundo. O prazo fica
 fora do cliente do Redis porque os tempos limite de socket não cobrem a resolução do nome e valem
 para cada endereço tentado. Se a publicação falhar, o webhook responde 200, registra um código e
 deixa a mensagem para a varredura (decisão 8).
+
+**Limite conhecido:** a publicação que passa do prazo termina sozinha em uma thread, e não há teto
+para essas threads. O gunicorn da demo é síncrono e atende uma requisição por vez, e os prazos de
+socket encerram a sobra em segundos. A resolução do nome depende do prazo do sistema.
 
 ## 3. Windows
 
@@ -109,6 +115,10 @@ processamento e banco fora do ar. O Celery não usa `retry` nem `acks_late`: com
 o comportamento também dependeria do `visibility_timeout` do Redis. O custo é a espera, de 30 a
 40 segundos mais a fila, nos casos de falha.
 
+Cada pedido de varredura vale por 60 segundos na fila. Sem prazo, eles se acumulariam enquanto não
+houvesse worker. Com um prazo igual ao intervalo, uma fila com mais de 10 segundos de atraso
+descartaria todas as varreduras. Com 60, até seis pedidos esperam juntos, o que não faz mal.
+
 Publicar de novo é seguro porque a tarefa recebe só o id do contato e consulta o que está
 pendente. Ela trava o contato e, em uma transação por mensagem, grava conversa, reserva, resposta
 e o status `processed`. Tarefas do mesmo contato esperam a vez; contatos diferentes andam em
@@ -116,11 +126,16 @@ paralelo. Uma tarefa repetida não encontra pendência e termina.
 
 - **Trava:** `FOR NO KEY UPDATE`, com `select_for_update(no_key=True)`. O `FOR UPDATE` comum
   bloquearia o webhook, que insere mensagens com chave estrangeira para o mesmo contato.
-- **Erro inesperado:** a transação é desfeita e outra soma a tentativa. A tarefa para, para que
-  as mensagens seguintes não passem à frente, e a varredura tenta de novo. Na 5ª tentativa, a
-  mensagem vira `failed` e a próxima do contato é processada.
-- **Banco fora do ar:** a tentativa não é contada, pois o defeito não é da mensagem. O código
-  SQLSTATE separa a queda de conexão, a falta de recursos e o desligamento dos demais erros.
+- **Erro inesperado:** os efeitos ficam em um savepoint. No erro, só ele é desfeito, e a tentativa
+  é somada na mesma transação, sem soltar a trava. Com duas transações, outra tarefa poderia
+  processar a mensagem entre elas e a falha não seria contada. As chaves estrangeiras são
+  conferidas dentro do savepoint; no commit, a recusa desfaria também a contagem.
+- **Depois do erro:** a tarefa para, para que as mensagens seguintes não passem à frente, e a
+  varredura tenta de novo. Na 5ª tentativa, a mensagem vira `failed` e a próxima do contato é
+  processada.
+- **Banco fora do ar:** a tentativa não é contada, pois o defeito não é da mensagem. Se a sessão
+  caiu, gravar a tentativa também falha. A falta de recursos no servidor (SQLSTATE classe 53)
+  mantém a sessão e é separada pelo código. Deadlock e `statement_timeout` contam.
 - **Logs:** só id interno, código e tipo da exceção. A exceção não chega ao Celery, que
   registraria o texto dela.
 
