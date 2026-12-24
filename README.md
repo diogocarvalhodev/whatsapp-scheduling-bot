@@ -2,9 +2,13 @@
 
 Demo de agendamento por mensagens, da escolha do serviço à confirmação da reserva.
 
-Roda contra um simulador local, sem conta na Meta. O envio nunca foi exercitado contra a Meta real.
+Roda contra um simulador local, sem conta na Meta. O envio nunca foi exercitado
+contra a Meta real.
 
-[![CI](https://github.com/diogocarvalhodev/whatsapp-scheduling-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/diogocarvalhodev/whatsapp-scheduling-bot/actions/workflows/ci.yml)
+[![CI][ci-badge]][ci]
+
+[ci-badge]: https://github.com/diogocarvalhodev/whatsapp-scheduling-bot/actions/workflows/ci.yml/badge.svg
+[ci]: https://github.com/diogocarvalhodev/whatsapp-scheduling-bot/actions/workflows/ci.yml
 
 ![Agendamento pelo terminal](docs/demo.gif)
 
@@ -66,13 +70,15 @@ você> /sair
 No Bash, consulte a reserva.
 
 ```bash
-curl --noproxy 127.0.0.1 -fsS -H "X-API-Key: local-demo-bookings-key" http://127.0.0.1:8030/bookings
+curl --noproxy 127.0.0.1 -fsS -H "X-API-Key: local-demo-bookings-key" \
+  http://127.0.0.1:8030/bookings
 ```
 
 No PowerShell, consulte com `curl.exe`.
 
 ```powershell
-curl.exe --noproxy 127.0.0.1 -fsS -H "X-API-Key: local-demo-bookings-key" http://127.0.0.1:8030/bookings
+curl.exe --noproxy 127.0.0.1 -fsS -H "X-API-Key: local-demo-bookings-key" `
+  http://127.0.0.1:8030/bookings
 ```
 
 A resposta contém a reserva em `items`, com `"phone": "***0001"`. O campo `starts_at` traz a
@@ -116,12 +122,13 @@ flowchart LR
 
 ## Decisões e trade-offs
 
-- O webhook compara o HMAC do corpo bruto em tempo constante e confirma o recebimento após
-  gravar a entrada. A conversa fica com o worker. Se a tarefa sumir, a entrada espera a varredura.
+- O webhook compara o HMAC do corpo bruto em tempo constante e confirma o recebimento
+  após gravar a entrada. A conversa fica com o worker. Se a tarefa sumir, a entrada
+  espera a varredura.
 - Uma restrição única no PostgreSQL decide quem fica com o horário quando duas pessoas
   confirmam juntas. O horário fica livre para disputa até a confirmação.
 - O envio usa um lease e um token por tentativa. Se o worker perde a confirmação do provedor,
-  a resposta fica incerta e pode se perder. O bot evita reenviá-la e mantém a reserva.
+  a resposta fica incerta e pode se perder. O bot não a reenvia e a reserva continua valendo.
 
 Veja [docs/decisoes.md](docs/decisoes.md).
 
@@ -167,18 +174,26 @@ O cenário também verifica que o simulador não registrou pedidos fora do contr
 - Se a tarefa se perder na fila, o trabalho aguarda a varredura e a disponibilidade do
   worker e do Redis. Entrada e saída compartilham o worker. Uma mensagem que derruba o
   processo pode continuar pendente sem somar tentativa.
+- Depois de cinco falhas de processamento contadas, a entrada vira `failed` e fica
+  sem resposta. Uma saída com 4xx diferente de 429 ou que esgota as cinco tentativas
+  também vira `failed`. O bot não retoma nenhuma das duas.
+- Se dois POSTs do mesmo contato terminarem fora de ordem, vale a ordem das mensagens
+  já gravadas.
 - O webhook limita o corpo a 3 MiB e descarta mensagens sem telefone. A publicação pode
   continuar em segundo plano depois do prazo de espera do webhook.
 - A conversa aceita texto e seleção de lista ou botão. Só a seleção válida avança as
   escolhas. Há até dez opções por lista. A demo usa um recurso com horários de 30 minutos
   e não cancela nem remarca reservas. A carga de exemplo exige que o fuso de exibição
   mantenha os horários na grade de meia hora.
+- A carga de exemplo cria doze horários, cerca de seis horas, na subida do serviço web.
+  Para gerar horários a partir da hora atual, rode
+  `docker compose exec web python manage.py seed_demo` no Bash ou no PowerShell.
 - Não há janela de 24 horas, modelos de mensagem nem acompanhamento de entrega. O estado
   `sent` significa que o provedor respondeu com um identificador válido.
 - A consulta usa uma única chave compartilhada. O Compose publica portas só em loopback
   e usa HTTP sem TLS. `/health` é público e as rotas auxiliares do simulador não exigem
   autenticação.
-- O banco guarda contatos, reservas e registros de entrada e saída sem exclusão
+- O banco guarda o telefone dos contatos, reservas e registros de entrada e saída sem exclusão
   automática. O corpo do webhook e o texto recebido ficam fora do banco. O simulador
   guarda seu histórico em memória. Se ele reiniciar, reabra o chat.
 - O simulador valida o subconjunto do contrato que a demo usa. O teste com worker no
