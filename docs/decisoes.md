@@ -14,9 +14,15 @@ e os testes foram escritos para este projeto.
 
 ## 2. Redis como transporte
 
-As tarefas usam só JSON e não há backend de resultado. A publicação não tenta de novo e a
-conexão tem prazo curto, para que um Redis fora do ar não segure uma requisição. A recuperação
-do que não foi publicado caberá ao banco.
+As tarefas usam só JSON, levam só ids e não há backend de resultado. O que precisa ser feito
+está no PostgreSQL; o Redis apenas avisa um worker. Perder o Redis atrasa a resposta, mas não
+perde a mensagem.
+
+O webhook publica depois do commit, para que a tarefa nunca procure uma linha ainda não gravada.
+A publicação não tenta de novo e a requisição espera por ela no máximo 1 segundo. O prazo fica
+fora do cliente do Redis porque os tempos limite de socket não cobrem a resolução do nome e valem
+para cada endereço tentado. Se a publicação falhar, o webhook responde 200, registra um código e
+deixa a mensagem para a varredura (decisão 8).
 
 ## 3. Windows
 
@@ -94,3 +100,29 @@ descrição com até 72 caracteres do nome.
 Confirmar devolve a ação de reservar. O chamador tenta a reserva e fornece o resultado a uma
 segunda função, junto com a lista atualizada se o horário estiver ocupado ou já tiver passado.
 As respostas seguem o formato da Meta e o destinatário entra no momento do envio.
+
+## 8. Um só mecanismo de recuperação
+
+A cada 10 segundos, o Celery beat pede uma varredura: contatos com mensagem pendente há mais de
+30 segundos voltam para a fila. Isso cobre publicação perdida, worker morto, erro no
+processamento e banco fora do ar. O Celery não usa `retry` nem `acks_late`: com dois mecanismos,
+o comportamento também dependeria do `visibility_timeout` do Redis. O custo é a espera, de 30 a
+40 segundos mais a fila, nos casos de falha.
+
+Publicar de novo é seguro porque a tarefa recebe só o id do contato e consulta o que está
+pendente. Ela trava o contato e, em uma transação por mensagem, grava conversa, reserva, resposta
+e o status `processed`. Tarefas do mesmo contato esperam a vez; contatos diferentes andam em
+paralelo. Uma tarefa repetida não encontra pendência e termina.
+
+- **Trava:** `FOR NO KEY UPDATE`, com `select_for_update(no_key=True)`. O `FOR UPDATE` comum
+  bloquearia o webhook, que insere mensagens com chave estrangeira para o mesmo contato.
+- **Erro inesperado:** a transação é desfeita e outra soma a tentativa. A tarefa para, para que
+  as mensagens seguintes não passem à frente, e a varredura tenta de novo. Na 5ª tentativa, a
+  mensagem vira `failed` e a próxima do contato é processada.
+- **Banco fora do ar:** a tentativa não é contada, pois o defeito não é da mensagem. O código
+  SQLSTATE separa a queda de conexão, a falta de recursos e o desligamento dos demais erros.
+- **Logs:** só id interno, código e tipo da exceção. A exceção não chega ao Celery, que
+  registraria o texto dela.
+
+**Limites conhecidos:** uma mensagem que derrube o processo do worker não soma tentativa. Se dois
+POSTs do mesmo contato terminarem fora de ordem, vale a ordem das mensagens já gravadas.
