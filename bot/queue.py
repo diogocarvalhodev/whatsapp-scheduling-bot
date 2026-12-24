@@ -18,7 +18,11 @@ def publish(task_name: str, ids: Sequence[int]) -> None:
     if not ids:
         return
     try:
-        with app.connection_for_write() as connection, app.amqp.Producer(connection) as producer:
+        # Kombu would try to connect again on its own, even with task_publish_retry disabled.
+        with (
+            app.connection_for_write(transport_options={"max_retries": 0}) as connection,
+            app.amqp.Producer(connection) as producer,
+        ):
             for item in ids:
                 app.send_task(task_name, args=[item], producer=producer)
     except Exception as error:

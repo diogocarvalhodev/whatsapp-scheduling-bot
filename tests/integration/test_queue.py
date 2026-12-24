@@ -1,5 +1,7 @@
+import contextlib
 import logging
 import socket
+import threading
 import time
 
 import pytest
@@ -10,25 +12,55 @@ from django.utils import timezone
 from bot.inbox import save_messages
 from bot.models import Contact, InboundMessage
 from bot.payload import parse_webhook
+from bot.queue import publish
 from config import celery_app
 from tests.meta_payload import APP_SECRET, OTHER_PHONE, PHONE_NUMBER_ID, encode, sign, text
 
 
-@pytest.fixture(params=["refused", "silent"])
-def broken_redis(request):
+@pytest.fixture
+def broker_socket():
+    """Point the broker at a reserved local port, which refuses connections until it listens."""
     original = celery_app.conf.broker_url
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        # A silent server accepts the connection and never answers.
-        port = server.getsockname()[1] if request.param == "silent" else 1
-        celery_app.conf.broker_url = f"redis://127.0.0.1:{port}/0"
-        yield
-        celery_app.conf.broker_url = original
+    threads = set(threading.enumerate())
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        celery_app.conf.broker_url = f"redis://127.0.0.1:{server.getsockname()[1]}/0"
+        yield server
+    # A late publication must not reach the restored broker.
+    for thread in set(threading.enumerate()) - threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    celery_app.conf.broker_url = original
+
+
+def test_publishing_connects_only_once(broker_socket):
+    broker_socket.listen()
+    broker_socket.settimeout(10)
+    connections = []
+
+    def drop_connections():
+        with contextlib.suppress(OSError):
+            while True:
+                broker_socket.accept()[0].close()
+                connections.append(1)
+
+    server = threading.Thread(target=drop_connections)
+    server.start()
+    publish("bot.ping", [1, 2])
+    broker_socket.close()
+    server.join(10)
+
+    assert len(connections) == 1
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("silent", [False, True])
 def test_webhook_answers_quickly_and_keeps_the_message_without_redis(
-    broken_redis, real_queue, settings, caplog
+    broker_socket, silent, real_queue, settings, caplog
 ):
+    if silent:
+        # The system accepts the connection, but nobody ever answers.
+        broker_socket.listen()
     settings.WHATSAPP_APP_SECRET = APP_SECRET
     settings.WHATSAPP_PHONE_NUMBER_ID = PHONE_NUMBER_ID
     body = encode(text("wamid.1"), text("wamid.2", OTHER_PHONE))
