@@ -77,3 +77,15 @@ depois, porque uma resposta lenta faria a Meta reenviar o evento.
   a query string.
 
 **Limite conhecido:** a Meta pode omitir o telefone. Essa mensagem é descartada com um código.
+
+## 7. Conversa sem acesso à infraestrutura
+
+A conversa decide a partir do estado, da mensagem recebida e das opções que o chamador
+consulta. A expiração de 30 minutos usa a chegada da mensagem. A lista de horários usa a
+hora do processamento para mostrar opções futuras. Os ids combinam ação, token e alvo.
+O bot compara cada id com as opções válidas no passo atual e gera um token ao iniciar ou
+recomeçar a conversa.
+
+Confirmar devolve a ação de reservar. O chamador tenta a reserva e fornece o resultado a uma
+segunda função, junto com a lista atualizada se o horário estiver ocupado ou já tiver passado.
+As respostas seguem o formato da Meta e o destinatário entra no momento do envio.
