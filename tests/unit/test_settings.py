@@ -10,11 +10,13 @@ VALID = {
     "DATABASE_URL": "postgresql://user:p%40ss@db.invalid:6000/name",
     "REDIS_URL": "redis://redis.invalid:6379/0",
     "DJANGO_SECRET_KEY": "test-only-secret-key",
+    "BOOKINGS_API_KEY": "test-only-bookings-key",
 }
 PRINT_SETTINGS = (
     "from config import settings as s;"
     "d = s.DATABASES['default'];"
-    "print(s.DEBUG, s.USE_TZ, s.TIME_ZONE, d['PASSWORD'], d['HOST'], d['PORT'], d['NAME'])"
+    "print(s.DEBUG, s.USE_TZ, s.TIME_ZONE, d['PASSWORD'], d['HOST'], d['PORT'], "
+    "d['NAME'], s.DISPLAY_TIME_ZONE.key)"
 )
 
 
@@ -23,7 +25,9 @@ def python(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     clean = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("DJANGO_", "CELERY_")) and key not in VALID
+        if not key.startswith(("DJANGO_", "CELERY_"))
+        and key not in VALID
+        and key != "DISPLAY_TIME_ZONE"
     }
     return subprocess.run(
         [sys.executable, "-c", code],
@@ -38,7 +42,16 @@ def python(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
 def test_defaults() -> None:
     result = python(PRINT_SETTINGS, VALID)
 
-    assert result.stdout.split() == ["False", "True", "UTC", "p@ss", "db.invalid", "6000", "name"]
+    assert result.stdout.split() == [
+        "False",
+        "True",
+        "UTC",
+        "p@ss",
+        "db.invalid",
+        "6000",
+        "name",
+        "America/Sao_Paulo",
+    ]
 
 
 @pytest.mark.parametrize("name", sorted(VALID))
@@ -83,3 +96,15 @@ def test_check_script_rejects_only_one_service_url(name: str) -> None:
 
     assert result.returncode != 0
     assert f"only {name} is set" in result.stderr
+
+
+def test_blank_api_key_prevents_startup() -> None:
+    result = python("import config.settings", VALID | {"BOOKINGS_API_KEY": " "})
+    assert result.returncode != 0
+    assert "Missing required environment variable: BOOKINGS_API_KEY" in result.stderr
+
+
+def test_invalid_display_time_zone_prevents_startup() -> None:
+    result = python("import config.settings", VALID | {"DISPLAY_TIME_ZONE": "invalid"})
+    assert result.returncode != 0
+    assert "DISPLAY_TIME_ZONE must be a valid IANA time zone" in result.stderr

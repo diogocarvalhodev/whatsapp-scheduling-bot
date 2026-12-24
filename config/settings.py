@@ -1,8 +1,12 @@
 import os
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from django.core.exceptions import ImproperlyConfigured
 
 from config.env import flag, postgres_database, required
 
 SECRET_KEY = required("DJANGO_SECRET_KEY")
+BOOKINGS_API_KEY = required("BOOKINGS_API_KEY")
 DEBUG = flag("DJANGO_DEBUG")
 ALLOWED_HOSTS = [
     host.strip()
@@ -25,6 +29,10 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 USE_TZ = True
 TIME_ZONE = "UTC"
+try:
+    DISPLAY_TIME_ZONE = ZoneInfo(os.environ.get("DISPLAY_TIME_ZONE", "America/Sao_Paulo"))
+except (ValueError, ZoneInfoNotFoundError):
+    raise ImproperlyConfigured("DISPLAY_TIME_ZONE must be a valid IANA time zone") from None
 
 # Redis is only a transport: no result backend, JSON only, and fail fast when it is down.
 CELERY_BROKER_URL = required("REDIS_URL")

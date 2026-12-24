@@ -48,6 +48,7 @@ def main() -> None:
         sys.exit(f"Set both DATABASE_URL and REDIS_URL, or neither (only {provided[0]} is set).")
     # Throwaway value for the checks; the application itself has no default.
     os.environ.setdefault("DJANGO_SECRET_KEY", "check-only-secret-key")
+    os.environ.setdefault("BOOKINGS_API_KEY", "check-only-bookings-key")
 
     if provided:
         run_checks()

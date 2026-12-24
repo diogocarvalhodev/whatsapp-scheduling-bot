@@ -6,6 +6,8 @@ x-app: &app
     REDIS_URL: redis://redis:6379/0
     # Fictitious local value.
     DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY-local-demo-secret-key}
+    BOOKINGS_API_KEY: ${BOOKINGS_API_KEY-local-demo-bookings-key}
+    DISPLAY_TIME_ZONE: ${DISPLAY_TIME_ZONE-America/Sao_Paulo}
 
 services:
   db:
