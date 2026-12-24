@@ -3,13 +3,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ImproperlyConfigured
 
-from config.env import flag, postgres_database, required
+from config.env import flag, http_base_url, postgres_database, required
 
 SECRET_KEY = required("DJANGO_SECRET_KEY")
 BOOKINGS_API_KEY = required("BOOKINGS_API_KEY")
 WHATSAPP_APP_SECRET = required("WHATSAPP_APP_SECRET")
 WHATSAPP_VERIFY_TOKEN = required("WHATSAPP_VERIFY_TOKEN")
 WHATSAPP_PHONE_NUMBER_ID = required("WHATSAPP_PHONE_NUMBER_ID")
+WHATSAPP_ACCESS_TOKEN = required("WHATSAPP_ACCESS_TOKEN")
+META_API_BASE_URL = http_base_url("META_API_BASE_URL")
 DEBUG = flag("DJANGO_DEBUG")
 ALLOWED_HOSTS = [
     host.strip()
@@ -47,6 +49,9 @@ LOGGING = {
         "django.db.backends": {"level": "INFO"},
         # Access lines carry the query string, where Meta sends the verification token.
         "django.server": {"handlers": ["null"], "propagate": False},
+        # Transport diagnostics may quote headers or other data from the provider.
+        "httpx": {"handlers": ["null"], "propagate": False},
+        "httpcore": {"handlers": ["null"], "propagate": False},
     },
 }
 

@@ -9,6 +9,7 @@ from config.celery import app
 logger = logging.getLogger(__name__)
 
 PROCESS_CONTACT = "bot.process_contact"
+SEND_CONTACT = "bot.send_contact"
 # The webhook must answer within two seconds, whatever happens to Redis.
 PUBLISH_DEADLINE_SECONDS = 1.0
 

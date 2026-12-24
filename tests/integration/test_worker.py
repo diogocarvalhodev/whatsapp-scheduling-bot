@@ -3,9 +3,11 @@ import os
 import subprocess
 import sys
 import time
+from collections import deque
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -15,10 +17,11 @@ from django.test import Client
 from django.utils import timezone
 from redis import Redis
 
-from bot.models import InboundMessage, OutboundMessage, Service
-from bot.tasks import ping, sweep
+from bot.conversation_messages import text_message
+from bot.models import Contact, InboundMessage, OutboundMessage, Service
+from bot.tasks import ping, send_contact, sweep
 from config import celery_app
-from tests.meta_payload import APP_SECRET, PHONE_NUMBER_ID, encode, sign, text
+from tests.meta_payload import APP_SECRET, PHONE, PHONE_NUMBER_ID, encode, sign, text
 
 ROOT = Path(__file__).parents[2]
 # The default queue is used as in production; only the key prefix isolates it from other runs.
@@ -31,11 +34,11 @@ celery_app.worker_main(sys.argv[2:])
 
 
 class Worker:
-    def __init__(self, process, log, console):
-        self.process, self.log, self.console = process, log, console
+    def __init__(self, process, lines):
+        self.process, self.lines = process, lines
 
     def output(self):
-        return self.log.read_text(encoding="utf-8") if self.log.exists() else ""
+        return "".join(self.lines.copy())
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 60
@@ -43,11 +46,7 @@ class Worker:
             if time.monotonic() > deadline:
                 break
             time.sleep(0.1)
-        assert done, (
-            f"worker exit code: {self.process.poll()}\n"
-            f"console:\n{self.console.read_text(errors='replace')[-3000:]}\n"
-            f"log:\n{self.output()[-3000:]}"
-        )
+        assert done, f"worker exit code: {self.process.poll()}\n{self.output()[-5000:]}"
 
 
 @pytest.fixture(scope="module")
@@ -65,45 +64,57 @@ def isolated_broker():
 
 
 @pytest.fixture(scope="module")
-def worker(isolated_broker, django_db_setup):
-    # Windows may still hold the log for a moment after the worker exits.
-    with TemporaryDirectory(ignore_cleanup_errors=True) as directory:
-        yield from run_worker(Path(directory) / "worker.log", isolated_broker)
+def worker(isolated_broker, django_db_setup, meta_server):
+    with run_worker(isolated_broker, meta_server.url) as running:
+        yield running
 
 
-def run_worker(log, broker_options):
+@contextmanager
+def run_worker(broker_options, meta_url, *, pool=None, queue=None):
     # The default prefork pool does not work on Windows.
-    pool = "solo" if sys.platform == "win32" else "prefork"
-    command = [sys.executable, "-c", START_WORKER, json.dumps(broker_options), "worker"]
+    pool = pool or ("solo" if sys.platform == "win32" else "prefork")
+    executable = sys.executable
+    env = os.environ | {"META_API_BASE_URL": meta_url}
+    if sys.platform == "win32":
+        # Run the interpreter directly so kill() terminates the worker, including in a venv.
+        executable = sys._base_executable
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+    command = [executable, "-c", START_WORKER, json.dumps(broker_options), "worker"]
     command += ["--pool", pool, "--concurrency", "1"]
-    command += ["--loglevel", "INFO", "--logfile", str(log)]
-    command += ["--without-gossip", "--without-mingle", "--without-heartbeat"]
+    if queue is not None:
+        command += ["--queues", queue]
+    command += ["--loglevel", "INFO", "--without-gossip", "--without-mingle", "--without-heartbeat"]
     database = urlsplit(os.environ["DATABASE_URL"])
-    test_database = database._replace(path=f"/{connection.settings_dict['NAME']}").geturl()
-    # A file, not a pipe: startup errors are kept and the worker never blocks on a full buffer.
-    console = log.with_name("console.log")
-    with console.open("wb") as stream:
-        process = subprocess.Popen(
-            command,
-            cwd=ROOT,
-            env=os.environ | {"DATABASE_URL": test_database},
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-        )
-    try:
-        yield Worker(process, log, console)
-    finally:
-        process.terminate()
+    env["DATABASE_URL"] = database._replace(path=f"/{connection.settings_dict['NAME']}").geturl()
+    with subprocess.Popen(
+        command,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    ) as process:
+        assert process.stdout is not None
+        lines = deque(maxlen=300)
+        reader = Thread(target=lines.extend, args=(process.stdout,), daemon=True)
+        reader.start()
         try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=10)
+            yield Worker(process, lines)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+            reader.join(timeout=5)
 
 
-def send(task):
+def send(task, *args, **options):
     with celery_app.connection_for_write() as broker:
-        return task.apply_async(connection=broker).id
+        return task.apply_async(args=args, connection=broker, **options).id
 
 
 def post(body, settings):
@@ -125,17 +136,18 @@ def test_real_worker_executes_task(worker):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_signed_post_becomes_a_pending_reply(worker, real_queue, settings):
+def test_signed_post_becomes_sent_replies(worker, real_queue, settings, meta_server):
     Service.objects.create(name="Consultoria")
 
     assert post(encode(text("wamid.1"), text("wamid.2")), settings).status_code == 200
 
-    worker.wait_for(lambda: OutboundMessage.objects.count() == 2)
+    worker.wait_for(lambda: OutboundMessage.objects.filter(status="sent").count() == 2)
     messages = InboundMessage.objects.order_by("received_at")
     assert [message.status for message in messages] == ["processed", "processed"]
     assert list(
         OutboundMessage.objects.order_by("id").values_list("logical_key", "status", "attempts")
-    ) == [(f"reply:{message.pk}", "pending", 0) for message in messages]
+    ) == [(f"reply:{message.pk}", "sent", 1) for message in messages]
+    assert [request[2]["type"] for request in meta_server.requests] == ["interactive"] * 2
 
 
 @pytest.mark.django_db(transaction=True)
@@ -148,7 +160,74 @@ def test_sweep_recovers_a_message_that_never_reached_redis(worker, publications,
 
     send(sweep)
 
-    worker.wait_for(OutboundMessage.objects.exists)
+    worker.wait_for(lambda: OutboundMessage.objects.filter(status="sent").exists())
     assert OutboundMessage.objects.get().logical_key == f"reply:{message.pk}"
     message.refresh_from_db()
     assert message.status == "processed"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_killed_after_post_never_repeats_it(
+    worker, isolated_broker, meta_server, monkeypatch, publications
+):
+    # The dedicated solo worker can be killed while the regular worker tries a duplicate task.
+    queue = f"crash-test-{uuid4().hex}"
+    contact = Contact.objects.create(wa_id=PHONE)
+    first, second = [
+        OutboundMessage.objects.create(
+            contact=contact,
+            logical_key=key,
+            payload=text_message(key),
+            next_attempt_at=timezone.now(),
+        )
+        for key in ("first", "second")
+    ]
+    entered, release, finished = Event(), Event(), Event()
+    original = meta_server.reply
+    request_count = len(meta_server.requests)
+
+    def hold_response(handler):
+        entered.set()
+        try:
+            assert release.wait(20)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(meta_server, "reply", hold_response)
+    try:
+        with run_worker(isolated_broker, meta_server.url, pool="solo", queue=queue) as dying:
+            send(send_contact, contact.pk, queue=queue)
+            assert entered.wait(15), dying.output()
+            duplicate = send(send_contact, contact.pk)
+            worker.wait_for(
+                lambda: f"Task bot.send_contact[{duplicate}] succeeded" in worker.output()
+            )
+            first.refresh_from_db()
+            assert (first.status, first.attempts, len(meta_server.requests)) == (
+                "sending",
+                1,
+                request_count + 1,
+            )
+            dying.process.kill()
+            dying.process.wait(timeout=10)
+    finally:
+        release.set()
+        if entered.is_set():
+            assert finished.wait(5)
+    monkeypatch.setattr(meta_server, "reply", original)
+
+    sweep()
+    assert publications == []
+    OutboundMessage.objects.filter(pk=first.pk).update(lease_until=timezone.now())
+    send(sweep)
+    send(sweep)
+    worker.wait_for(lambda: OutboundMessage.objects.filter(pk=second.pk, status="sent").exists())
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert (first.status, first.error, first.attempts) == ("uncertain", "lease_expired", 1)
+    assert first.claim_token is first.lease_until is None
+    assert second.status == "sent"
+    assert [entry[2]["text"]["body"] for entry in meta_server.requests[request_count:]] == [
+        "first",
+        "second",
+    ]

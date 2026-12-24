@@ -14,6 +14,8 @@ VALID = {
     "WHATSAPP_APP_SECRET": "test-only-app-secret",
     "WHATSAPP_VERIFY_TOKEN": "test-only-verify-token",
     "WHATSAPP_PHONE_NUMBER_ID": "000000000000001",
+    "WHATSAPP_ACCESS_TOKEN": "test-only-access-token",
+    "META_API_BASE_URL": "http://simulator.invalid:8080/v-test",
 }
 PRINT_SETTINGS = (
     "from config import settings as s;"
@@ -81,6 +83,16 @@ def test_invalid_database_url_is_not_echoed(url: str) -> None:
 
     assert result.returncode != 0
     assert "DATABASE_URL must be" in result.stderr
+    assert "hidden" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "url", ["file:///hidden", "http://hidden@localhost", "http://localhost/?hidden"]
+)
+def test_invalid_meta_base_url_is_not_echoed(url: str) -> None:
+    result = python("import config.settings", VALID | {"META_API_BASE_URL": url})
+    assert result.returncode != 0
+    assert "META_API_BASE_URL must be" in result.stderr
     assert "hidden" not in result.stderr
 
 

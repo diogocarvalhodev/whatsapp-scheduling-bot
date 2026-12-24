@@ -1,7 +1,11 @@
+import logging
+
 from celery import shared_task
 
-from bot import processing
-from bot.queue import PROCESS_CONTACT
+from bot import outbox, processing
+from bot.queue import PROCESS_CONTACT, SEND_CONTACT
+
+logger = logging.getLogger(__name__)
 
 
 @shared_task(name="bot.ping")
@@ -17,4 +21,16 @@ def process_contact(contact_id: int) -> None:
 
 @shared_task(name="bot.sweep")
 def sweep() -> None:
-    processing.sweep_inbound()
+    for direction, run in (
+        ("inbound", processing.sweep_inbound),
+        ("outbound", outbox.sweep_outbound),
+    ):
+        try:
+            run()
+        except Exception:
+            logger.error("sweep_failed code=sweep_interrupted direction=%s", direction)
+
+
+@shared_task(name=SEND_CONTACT)
+def send_contact(contact_id: int) -> None:
+    outbox.send_contact(contact_id)

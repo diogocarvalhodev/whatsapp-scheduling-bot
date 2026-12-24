@@ -52,6 +52,8 @@ def main() -> None:
     os.environ.setdefault("WHATSAPP_APP_SECRET", "check-only-app-secret")
     os.environ.setdefault("WHATSAPP_VERIFY_TOKEN", "check-only-verify-token")
     os.environ.setdefault("WHATSAPP_PHONE_NUMBER_ID", "000000000000001")
+    os.environ.setdefault("WHATSAPP_ACCESS_TOKEN", "check-only-access-token")
+    os.environ.setdefault("META_API_BASE_URL", "http://127.0.0.1:1")
 
     if provided:
         run_checks()

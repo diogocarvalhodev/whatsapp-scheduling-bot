@@ -1,6 +1,7 @@
 import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from django.conf import settings
@@ -33,7 +34,7 @@ from bot.models import (
     Service,
     Slot,
 )
-from bot.queue import PROCESS_CONTACT, publish
+from bot.queue import PROCESS_CONTACT, SEND_CONTACT, publish
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +135,7 @@ def _apply(contact: Contact, message: InboundMessage, *, now: datetime) -> None:
     message.status = InboundStatus.PROCESSED
     message.processed_at = now
     message.save(update_fields=["status", "processed_at"])
+    transaction.on_commit(partial(publish, SEND_CONTACT, [contact.pk]), robust=True)
 
 
 def _state(row: Conversation | None) -> ConversationState | None:

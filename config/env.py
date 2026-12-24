@@ -18,6 +18,26 @@ def flag(name: str) -> bool:
     return value == "true"
 
 
+def http_base_url(name: str) -> str:
+    value = required(name)
+    error = ImproperlyConfigured(f"{name} must be an HTTP(S) base URL without credentials or query")
+    try:
+        url = urlsplit(value)
+        if url.port == 0:
+            raise ValueError
+    except ValueError:
+        raise error from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or "?" in value
+        or "#" in value
+    ):
+        raise error
+    return value
+
+
 def postgres_database(name: str) -> dict[str, str]:
     """Translate a postgresql:// URL into Django settings, never echoing its value."""
     error = ImproperlyConfigured(f"{name} must be postgresql://user:password@host:port/database")
