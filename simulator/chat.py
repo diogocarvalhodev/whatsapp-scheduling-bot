@@ -59,15 +59,21 @@ def chat(
         if not line:
             show_new(0)
             continue
+        # A late reply may have replaced the menu the person was answering.
+        answered = menu
+        show_new(0)
+        if menu != answered:
+            write("Chegou resposta nova. Escolha outra vez: nada foi enviado.")
+            continue
         if menu and line.isascii() and line.isdecimal():
-            number = int(line)
+            # int() refuses endless digit strings; no menu needs more than three.
+            number = int(line) if len(line) <= 3 else 0
             if not 1 <= number <= len(menu):
                 write(f"Escolha um número de 1 a {len(menu)}.")
                 continue
             body = webhook.selection(phone, menu[number - 1])
         else:
             body = webhook.text(phone, line)
-        show_new(0)
         try:
             status = webhook.post(body)
         except OSError:
