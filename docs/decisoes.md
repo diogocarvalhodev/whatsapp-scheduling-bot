@@ -1,183 +1,181 @@
 # Decisões técnicas
 
-## 1. Stack e origem
+## 1. Django, migrações e origem
 
-Python 3.12, Django 5.2 LTS, Celery 5.7, Redis 8 e PostgreSQL 17 com psycopg 3. Django puro,
-sem DRF, admin, sessões ou login: não há usuário humano no sistema. O uv trava as dependências;
-ruff, mypy (com django-stubs) e pytest verificam o projeto. O Docker roda sem privilégios e o
-Compose publica as portas só em loopback.
+O bot usa Django 5.2 LTS pelo ORM, pelas migrações e pelas transações que organizam a
+conversa e as reservas no PostgreSQL 17. As views são do próprio Django. A demo não
+precisa de DRF, admin, sessão nem login. No Resume Job Matcher, FastAPI e Pydantic
+se encaixam no contrato de uma API de análise. Aqui, o centro do projeto é o estado
+persistente que o webhook e as tarefas compartilham.
+
+`makemigrations` gera arquivos versionados a partir de mudanças nos modelos. Esses
+arquivos registram operações e dependências do esquema. `migrate` aplica as que faltam
+e registra o histórico no banco. O Compose aplica as migrações antes da carga de
+exemplo e do Gunicorn. Alterar um modelo exige revisar e versionar a migração
+correspondente. `make check` detecta mudanças de modelo que ficaram sem migração.
 
 Do projeto próprio `resume-job-matcher` foram adaptados o script de checagem, Makefile,
 Dockerfile, .dockerignore, Compose (banco e aplicação web), CI, .gitignore, .python-version,
-LICENSE e a configuração das ferramentas. O código Django, o Celery, os serviços Redis e worker
-e os testes foram escritos para este projeto.
+LICENSE e a configuração das ferramentas. O código Django, a integração Celery, os serviços
+Redis e worker, o simulador e os testes foram escritos para esta demo. A stack usa Python
+3.12, Celery 5.7, Redis 8 e psycopg 3. O uv trava as dependências. As imagens da aplicação
+e do simulador usam um usuário sem privilégios de root.
 
-## 2. Redis como transporte
+## 2. Webhook assinado, resposta rápida e privacidade
 
-As tarefas usam só JSON, levam só ids e não há backend de resultado. O que precisa ser feito
-está no PostgreSQL; o Redis apenas avisa um worker. Perder o Redis atrasa a resposta, mas não
-perde a mensagem.
+O POST calcula o HMAC-SHA256 com o segredo do app sobre os bytes recebidos e compara
+o resultado com o digest do cabeçalho `X-Hub-Signature-256` em tempo constante.
+Gerar o JSON de novo poderia mudar espaços ou escapes. A comparação evita revelar pelo tempo quanto do
+digest coincidiu. Assinatura ausente, inválida ou malformada recebe 403 antes de ler o
+JSON. O limite é de 3 MiB. Um tamanho declarado acima do limite recebe 413 antes da
+leitura. Em uma requisição chunked, a leitura é limitada a 3 MiB mais um byte.
 
-O webhook publica depois do commit, para que a tarefa nunca procure uma linha ainda não gravada.
-A publicação abre a conexão uma só vez: além de `task_publish_retry=False`, é preciso
-`max_retries=0` nessa conexão, pois o Kombu repete a abertura por conta própria. O worker continua
-reconectando. A requisição espera pela publicação no máximo 1 segundo. O prazo fica
-fora do cliente do Redis porque os tempos limite de socket não cobrem a resolução do nome e valem
-para cada endereço tentado. Se a publicação falhar, o webhook responde 200, registra um código e
-deixa a mensagem para a varredura (decisão 8).
+O GET compara o token de verificação em tempo constante. Com modo `subscribe`, token
+válido e desafio presente, devolve o desafio em texto puro.
 
-**Limite conhecido:** a publicação que passa do prazo termina sozinha em uma thread, e não há teto
-para essas threads. O gunicorn da demo é síncrono e atende uma requisição por vez, e os prazos de
-socket encerram a sobra em segundos. A resolução do nome depende do prazo do sistema.
+O POST confirma com 200 após o commit, sem esperar conversa, reserva ou envio. Isso
+encurta a requisição e reduz reentregas por demora. Se o banco falhar durante a
+gravação, responde 503 e o provedor pode reenviar. Um evento assinado sem conteúdo
+aproveitável recebe 200 e gera código e contagem no log. Isso evita repetir eventos
+que o bot não consegue usar, como uma mensagem sem telefone. Uma entrada inválida
+é descartada sem derrubar as outras do lote.
 
-## 3. Windows
+A restrição única de `message_id` e `ON CONFLICT DO NOTHING` ignoram reentregas, inclusive
+simultâneas. O lote insere contatos e mensagens em ordem fixa para reduzir deadlocks
+entre lotes. Para processamento, `received_at` mantém a posição original com um
+microssegundo por mensagem.
 
-O Celery não tem suporte oficial no Windows e o pool padrão (`prefork`) não funciona ali. O
-teste com worker real usa `solo` no Windows e `prefork` no Linux.
+O bot guarda o identificador do contato, o ID da mensagem, o tipo e a seleção, além
+dos dados de processamento. O nome de perfil, o texto recebido e o corpo bruto ficam
+fora do banco. Os logs operacionais evitam telefone, texto, assinatura, ID externo da
+mensagem e texto das exceções. O Compose reduz detalhes dos erros do PostgreSQL e
+desliga o log de comandos que falharam, salvo no nível `panic`. Fora dele, ajuste
+esses logs no banco. O `runserver` e o Gunicorn da demo não registram acessos. Se
+houver proxy, omita a query string do log, pois ela pode conter o token de verificação.
+O projeto não tem exclusão automática de contatos, reservas ou históricos de entrada
+e saída.
 
+## 3. PostgreSQL como fonte de verdade e varredura
 
-## 4. Reserva garantida no banco
+Celery executa as tarefas. Redis transporta IDs em JSON, sem backend de resultados.
+O webhook publica após o commit e espera no máximo um segundo pela publicação. O
+Kombu recebe `max_retries=0` na conexão de publicação e o Celery desativa
+`task_publish_retry`. O worker pode reconectar. Se a publicação falhar, a entrada
+continua no PostgreSQL e o webhook responde 200. Se exceder o prazo, a thread pode
+continuar. Não há teto de threads de publicação e o prazo de resolução de DNS
+depende do sistema.
 
-Cada horário ocupa 30 minutos de um recurso. O PostgreSQL rejeita dois horários no mesmo
-recurso com o mesmo início e duas reservas para o mesmo horário, mesmo que as confirmações
-cheguem juntas. A lista de horários livres é uma fotografia e pode mudar até a confirmação.
-A inserção usa um savepoint. Se outra confirmação já criou a reserva, o Django desfaz a
-inserção perdedora e a transação pode continuar. Os demais erros do banco sobem para quem chamou.
+O worker trava o contato com `FOR NO KEY UPDATE`. A trava serializa o processamento
+do mesmo contato e permite inserir mensagens que referenciam esse contato. A
+tarefa pega a entrada pendente mais antiga já gravada. Conversa, reserva, saída
+e status `processed` entram na mesma transação. A chave única `reply:<id da entrada>`
+limita a saída registrada a uma por entrada. Uma tarefa repetida só pega trabalho
+ainda pendente. Se dois POSTs terminarem fora de ordem, o worker só pode ordenar
+as mensagens que já estão no banco.
 
-A consulta `GET /bookings` exige a chave no cabeçalho `X-API-Key`. Aceita `page` de 1 a 10.000
-e `page_size` de 1 a 50, com padrão de 10. Uma consulta traz os campos relacionados e uma
-linha adicional indica se há outra página. Cada telefone válido sai só com os quatro últimos
-dígitos e a resposta traz `Cache-Control: no-store`.
+Um savepoint desfaz os efeitos de uma falha e mantém a trava para registrar a
+tentativa na mesma transação. As chaves estrangeiras são verificadas no savepoint
+para que a contagem sobreviva a uma recusa. A tarefa para na falha e a varredura
+retoma depois. Na quinta falha contada, a entrada vira `failed` e libera a seguinte.
+Falta de recursos do PostgreSQL e perda da sessão não somam tentativa. Se a
+mensagem derrubar o processo do worker, a tentativa também pode ficar sem registro.
 
-## 5. Fuso horário
+O Celery beat agenda uma varredura a cada 10 segundos. A tarefa reenfileira entradas
+pendentes há mais de 30 segundos e saídas pendentes cujo prazo chegou. Também marca
+envios com lease vencido como `uncertain` (decisão 6). Cada varredura expira em
+60 segundos. Um worker descarta a tarefa vencida quando ela sair da fila.
+Sem `retry` ou `acks_late` do Celery, a recuperação do trabalho gravado depende do
+banco. O custo de perder a tarefa é esperar a próxima varredura elegível, além
+do tempo de indisponibilidade ou atraso da fila.
 
-Os horários são gravados em UTC, sempre em minutos 00 ou 30, sem segundos ou frações. A
-consulta converte para `DISPLAY_TIME_ZONE` (padrão `America/Sao_Paulo`) e inclui o deslocamento
-no horário retornado. Assim, cada reserva identifica um instante, mesmo em mudanças de fuso.
+## 4. Conversa com lógica separada da infraestrutura
 
-O comando `python manage.py seed_demo` cria serviços, um recurso e horários futuros de exemplo.
-Ele confere o deslocamento de cada horário antes de gravar. Em fusos como `Asia/Kathmandu`,
-que usa UTC+5:45, a grade UTC cai nos minutos 15 e 45 locais. Nesse caso o comando falha
-sem gravar dados, pois a grade local solicitada não cabe na grade UTC.
+A função de decisão recebe estado, evento, opções, hora e um gerador de token.
+Ela devolve estado, resposta e eventual ação de reserva. O worker consulta o banco
+e tenta reservar. Outra função monta a resposta a partir do resultado. Assim, os
+testes cobrem as transições com entradas controladas.
 
-## 6. Webhook: assinatura e resposta rápida
+Os IDs das opções combinam ação, token e alvo. Uma seleção só avança se corresponder
+a uma opção válida no passo atual. Início e recomeço geram outro token. Texto ou
+conteúdo não suportado durante uma conversa ativa recebe o passo atual com uma dica
+quando ainda há opções. A conversa nova menciona a próxima reserva futura, se houver.
 
-A Meta assina cada POST com HMAC-SHA256 e o segredo do app. A assinatura é calculada sobre os
-bytes recebidos, antes de ler o JSON: decodificar e gerar o JSON de novo poderia mudar espaços
-ou escapes e, com eles, o resultado. A comparação leva tempo constante. Assinatura ausente,
-malformada ou errada recebe 403. Um corpo que declara mais de 3 MB recebe 413 sem ser lido. Sem
-tamanho declarado (`chunked`), a leitura para um byte depois do limite.
+A expiração é avaliada pela hora de chegada da entrada. O novo prazo fica pelo menos
+30 minutos à frente da hora de processamento. Essa hora também serve de referência para
+listar os próximos horários. As listas têm até dez opções. Sem serviço ou horário
+disponível, o bot avisa e encerra. Nomes de serviço acima de 24 caracteres são
+abreviados no título e incluídos na descrição com até 72 caracteres. A demo não
+cancela nem remarca reservas.
 
-A requisição só grava as mensagens e responde 200 depois do commit. O processamento fica para
-depois, porque uma resposta lenta faria a Meta reenviar o evento.
+## 5. Reserva e consulta no banco
 
-- **Repetição:** a restrição única de `message_id` ignora a mensagem repetida, sem consulta
-  prévia, mesmo com dois POSTs simultâneos. Os lotes inserem contatos e mensagens em ordem fixa,
-  para que um não trave o outro. A ordem de chegada dentro do lote fica em `received_at`, com um
-  microssegundo por posição.
-- **Falha do banco:** responde 503 sem nada gravado, e a Meta reenvia.
-- **Conteúdo que não serve:** com assinatura válida, responde 200 e registra só um código e a
-  quantidade. Um erro faria a Meta repetir o que nunca vai funcionar. Os ids são conferidos antes
-  de gravar: um valor que o PostgreSQL recusaria é descartado sem derrubar o lote.
-- **Privacidade:** o corpo e o texto não são gravados. Os logs não trazem telefone, texto,
-  assinatura nem o id da mensagem, que pode conter o telefone codificado. O texto dos erros do
-  banco também fica fora, pois pode citar a linha recusada.
-- **Logs dos servidores:** o PostgreSQL, por padrão, registra a linha e o comando recusados. O
-  Compose desliga isso com `log_error_verbosity=terse` e `log_min_error_statement=panic`. Fora
-  do Compose, essa configuração cabe a quem opera o banco. O token de verificação chega na URL,
-  por isso o `runserver` e o gunicorn não registram os acessos. Um proxy na frente precisa omitir
-  a query string.
+Cada reserva ocupa um horário de 30 minutos. O banco exige que cada início caia na
+grade de meia hora UTC. A combinação de recurso e início é única, assim como a
+reserva por horário. A lista de horários
+livres pode mudar até a confirmação. Consultar antes da inserção não resolve a
+corrida. O savepoint permite desfazer a tentativa que perdeu na restrição única e
+montar uma nova lista com os horários disponíveis. Um horário passado também é
+recusado. Outros erros do banco chegam ao processamento de falhas.
 
-**Limite conhecido:** a Meta pode omitir o telefone. Essa mensagem é descartada com um código.
+`GET /bookings` exige `X-API-Key`, comparada em tempo constante. A consulta ordena por
+horário e ID. Aceita páginas de 1 a 10.000 e tamanho de 1 a 50, com 10 por padrão.
+Ler as relações de horário, serviço, recurso e contato para cada reserva
+separadamente causaria N+1. O ORM usa `values_list` com joins em uma consulta e
+busca uma linha extra para saber se há próxima página. A resposta mascara o
+telefone e inclui `Cache-Control: no-store`.
 
-## 7. Conversa sem acesso à infraestrutura
+O banco usa UTC. O chat e a consulta convertem para `DISPLAY_TIME_ZONE`, que
+por padrão é `America/Sao_Paulo`. A consulta inclui o deslocamento no ISO 8601.
+`seed_demo` cria três serviços, um recurso e doze horários futuros alinhados
+em UTC. Se algum deslocamento cair fora da grade de meia hora, como UTC+5:45
+em `Asia/Kathmandu`, a carga falha antes de gravar.
 
-A conversa decide a partir do estado, da mensagem recebida e das opções que o chamador
-consulta. Para saber se a conversa expirou, o bot compara a chegada da mensagem com o prazo
-vigente. Ao iniciar, renovar ou recomeçar, o novo prazo fica pelo menos 30 minutos após o
-processamento. Essa é também a hora de referência para listar horários futuros. Os ids combinam
-ação, token e alvo. O bot compara cada id com as opções válidas no passo atual e gera um token
-ao iniciar ou recomeçar a conversa.
+## 6. Envio com lease e resultado incerto
 
-Quando o nome do serviço passa de 24 caracteres, a lista abrevia o título e inclui uma
-descrição com até 72 caracteres do nome.
-[Documentação da Meta](https://developers.facebook.com/docs/whatsapp/guides/interactive-messages?locale=pt_BR).
+Uma transação curta assume a saída pendente mais antiga do contato, grava `sending`
+com um token e abre um lease de 30 segundos. O POST sai depois do commit, com até
+10 segundos dentro do lease. DNS, TCP e TLS compartilham até 5 segundos desse
+prazo. O cliente desativa redirecionamentos e proxies de ambiente. Para gravar
+o resultado, o worker trava o contato e a saída. Um token diferente ou um
+lease vencido invalida o resultado pelo relógio do PostgreSQL.
 
-Confirmar devolve a ação de reservar. O chamador tenta a reserva e fornece o resultado a uma
-segunda função, junto com a lista atualizada se o horário estiver ocupado ou já tiver passado.
-As respostas seguem o formato da Meta e o destinatário entra no momento do envio.
+Uma resposta 2xx com ID válido vira `sent`. O cliente valida até 16 KiB do
+corpo e usa mais um byte para detectar excesso. Um 429 ou uma falha de conexão
+identificada antes do POST volta a `pending`. O banco agenda esperas de
+10, 20, 40 e 80 segundos. Um `Retry-After` maior pode estender a espera até
+cinco minutos. Na quinta tentativa repetível, fica `failed`. Os demais 4xx
+também viram `failed`. Enquanto a primeira saída aguarda nova tentativa,
+as seguintes do contato esperam.
 
-## 8. Um só mecanismo de recuperação
+Um 5xx, um timeout após iniciar o envio, uma conexão perdida no envio ou uma
+resposta ilegível deixam o resultado `uncertain`. Se o worker cair depois do
+envio e antes de gravar, a varredura marca `uncertain` quando o lease vence.
+O provedor pode ter aceitado o POST. A integração não tem chave de idempotência
+para o envio. Repetir uma saída incerta pode duplicá-la, então o bot não a
+reenvia. Uma resposta pode se perder e a reserva confirmada continua valendo.
 
-A cada 10 segundos, o Celery beat pede uma varredura: contatos com mensagem pendente há mais de
-30 segundos voltam para a fila. Isso cobre publicação perdida, worker morto, erro no
-processamento e banco fora do ar. O Celery não usa `retry` nem `acks_late`: com dois mecanismos,
-o comportamento também dependeria do `visibility_timeout` do Redis. O custo é a espera, de 30 a
-40 segundos mais a fila, nos casos de falha.
+Entrada e saída usam o mesmo worker. Um provedor lento pode atrasar novas
+entradas. O estado `sent` registra a aceitação indicada pela resposta HTTP.
+O projeto não acompanha a entrega e descarta as notificações de status.
 
-Cada pedido de varredura vale por 60 segundos, então há até seis válidos ao mesmo tempo, o que não
-faz mal. Os vencidos ficam na fila até um worker os descartar sem executar. Assim, depois de um
-período sem worker, só os recentes consultam o banco. Com um prazo igual ao intervalo, uma fila com
-mais de 10 segundos de atraso descartaria todas as varreduras.
+## 7. Simulador separado e ambiente local
 
-Publicar de novo é seguro porque a tarefa recebe só o id do contato e consulta o que está
-pendente. Ela trava o contato e, em uma transação por mensagem, grava conversa, reserva, resposta
-e o status `processed`. Tarefas do mesmo contato esperam a vez; contatos diferentes andam em
-paralelo. Uma tarefa repetida não encontra pendência e termina.
+O simulador usa só a biblioteca padrão, tem imagem própria e não importa o
+código do bot. Valida token, campos e limites de forma independente para que
+um erro compartilhado não passe nos dois lados. Cobre só os campos usados
+pela demo. Fora desse recorte, recusa pedidos com 400 e registra o motivo,
+sem o conteúdo. Guarda envios em memória. As rotas auxiliares de leitura
+e injeção de falhas não têm autenticação. O reinício apaga o histórico do
+simulador e exige reabrir o chat.
 
-- **Trava:** `FOR NO KEY UPDATE`, com `select_for_update(no_key=True)`. O `FOR UPDATE` comum
-  bloquearia o webhook, que insere mensagens com chave estrangeira para o mesmo contato.
-- **Erro inesperado:** os efeitos ficam em um savepoint. No erro, só ele é desfeito, e a tentativa
-  é somada na mesma transação, sem soltar a trava. Com duas transações, outra tarefa poderia
-  processar a mensagem entre elas e a falha não seria contada. As chaves estrangeiras são
-  conferidas dentro do savepoint; no commit, a recusa desfaria também a contagem.
-- **Depois do erro:** a tarefa para, para que as mensagens seguintes não passem à frente, e a
-  varredura tenta de novo. Na 5ª tentativa, a mensagem vira `failed` e a próxima do contato é
-  processada.
-- **Banco fora do ar:** a tentativa não é contada, pois o defeito não é da mensagem. Se a sessão
-  caiu, gravar a tentativa também falha. A falta de recursos no servidor (SQLSTATE classe 53)
-  mantém a sessão e é separada pelo código. Deadlock e `statement_timeout` contam.
-- **Logs:** só id interno, código e tipo da exceção. A exceção não chega ao Celery, que
-  registraria o texto dela.
+O Compose fixa a URL de envio no simulador. O cliente de terminal usa o
+mesmo segredo fictício do bot para assinar o webhook. Esse cenário cobre o
+fluxo local e falhas simuladas. O envio nunca foi exercitado contra a Meta
+real. O código não aplica a janela de 24 horas nem envia modelos de mensagem.
 
-**Limites conhecidos:** uma mensagem que derrube o processo do worker não soma tentativa. Se dois
-POSTs do mesmo contato terminarem fora de ordem, vale a ordem das mensagens já gravadas.
-
-## 9. Por que o envio não promete exatamente uma vez
-
-O worker grava `sending`, o token da tentativa e um lease de 30 segundos numa transação curta.
-Depois do commit, faz o POST com prazo total de até 10 segundos, limitado pelo tempo restante
-do lease, e desativa redirects e proxies do ambiente. DNS, TCP e TLS compartilham até 5 segundos
-dentro desse prazo. No início do envio dos cabeçalhos, o cliente passa a usar o prazo total já
-definido. Ao aplicar o resultado, o worker trava o contato e a saída e consulta o relógio do
-Postgres.
-Se o token mudou ou o lease venceu, descarta o resultado. Uma saída pendente bloqueia as
-seguintes do mesmo contato até a próxima tentativa. `sent`, `failed` e `uncertain` liberam a fila.
-
-O serviço remoto pode aceitar o POST e a conexão cair antes de o worker receber o id. O worker
-também pode morrer antes de gravá-lo. Sem uma chave de idempotência documentada para esse envio,
-repetir nesses casos pode duplicar a resposta. A varredura marca leases vencidos como `uncertain`.
-O custo aceito é perder uma resposta em alguns casos. A reserva já confirmada continua valendo.
-
-O banco agenda nova tentativa após 429 ou falha antes de iniciar o POST, inclusive se o prazo
-de conexão esgotar. Depois de iniciar o envio, um timeout deixa a saída `uncertain`. As quatro
-esperas são de 10, 20, 40 e 80 segundos. Um `Retry-After` maior estende a espera até cinco
-minutos.
-Após a quinta tentativa a saída fica `failed`. A primeira tentativa usa o relógio do Postgres,
-o mesmo da varredura de saídas pendentes. Os erros do provedor viram códigos fixos. Para
-respostas 2xx, o cliente aceita até 16 KiB e usa mais um byte para detectar excesso.
-
-### Limites conhecidos
-
-Entrada e saída compartilham os slots do worker. Um provedor lento pode atrasar o processamento
-de novas mensagens.
-
-## 10. Simulador separado da aplicação
-
-O simulador da Meta usa só a biblioteca padrão, tem imagem própria e não importa nada de `bot/`.
-Ele confere o token, os campos e os limites a partir da documentação: se reaproveitasse o código
-do bot, um erro de contrato passaria nos dois lados. Um pedido fora do contrato recebe 400 e o
-motivo vai para o log, sem o conteúdo. Ele aceita só os
-campos que este bot usa, então recusa outros que a Meta aceita. As rotas `/_sim/...`, que programam falhas e mostram as
-mensagens, não têm autenticação; o Compose as publica só em loopback. No Compose, o endereço de
-envio é fixo no simulador, para o ambiente local nunca alcançar o provedor real.
+As portas publicadas ficam em loopback e usam HTTP sem TLS nas interfaces
+web e do simulador. A consulta usa uma chave compartilhada. `/health` é
+pública e informa que o processo HTTP responde. Configurações obrigatórias
+como segredo, token e chave ausentes impedem a inicialização do bot. O
+Compose roda em Linux. O teste com worker usa `solo` no Windows e
+`prefork` por padrão no Linux.
