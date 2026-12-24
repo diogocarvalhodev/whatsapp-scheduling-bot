@@ -449,10 +449,11 @@ def lose_a_deadlock(cursor):
     with admin_session() as other, ThreadPoolExecutor(max_workers=1) as executor:
         # Only the session that checks for deadlocks is cancelled, so the other must not check.
         other.execute("SET deadlock_timeout = '1min'")
+        other.execute("SET statement_timeout = '20s'")
         other.execute("SELECT pg_advisory_lock(1)")
         executor.submit(other.execute, "SELECT pg_advisory_lock(2)")
-        wait_until_blocked(other.info.backend_pid, connection.connection.info.backend_pid)
         try:
+            wait_until_blocked(other.info.backend_pid, connection.connection.info.backend_pid)
             cursor.execute("SELECT pg_advisory_xact_lock(1)")
         finally:
             other.cancel_safe()
