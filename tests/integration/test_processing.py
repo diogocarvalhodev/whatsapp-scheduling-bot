@@ -1,13 +1,13 @@
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from itertools import count
 from threading import Event
 
 import psycopg
 import pytest
-from django.db import OperationalError, connection
+from django.db import DatabaseError, OperationalError, connection
 from django.utils import timezone
 
 from bot import processing
@@ -96,27 +96,38 @@ def pause_first_call(monkeypatch, name):
 
 
 def in_thread(executor, contact_id):
+    """Run the task in its own session; return its future and the id of that session."""
+    session = Future()
+
     def run():
         try:
+            connection.ensure_connection()
+            session.set_result(connection.connection.info.backend_pid)
             process_contact(contact_id)
         finally:
             connection.close()
 
-    return executor.submit(run)
+    return executor.submit(run), session.result(timeout=10)
 
 
-def wait_until_a_session_is_blocked():
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()"
-                " AND cardinality(pg_blocking_pids(pid)) > 0)"
-            )
-            if cursor.fetchone()[0]:
+def admin_session():
+    params = connection.get_connection_params()
+    login = {key: params[key] for key in ("dbname", "user", "password", "host", "port")}
+    return psycopg.connect(**login, autocommit=True)
+
+
+def wait_until(sql, params):
+    with admin_session() as admin:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if admin.execute(sql, params).fetchone()[0]:
                 return
-        time.sleep(0.01)
-    pytest.fail("no session ever waited for a lock")
+            time.sleep(0.01)
+    pytest.fail(f"never became true: {sql}")
+
+
+def wait_until_blocked(waiting, holding):
+    wait_until("SELECT %s = ANY(pg_blocking_pids(%s))", [holding, waiting])
 
 
 @pytest.mark.django_db
@@ -202,7 +213,7 @@ def test_tasks_of_one_contact_take_turns_without_blocking_the_webhook(monkeypatc
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         try:
-            first = in_thread(executor, contact_id)
+            first, first_session = in_thread(executor, contact_id)
             assert entered.wait(10)
             with connection.cursor() as cursor:
                 cursor.execute("SET lock_timeout = '3s'")
@@ -212,8 +223,8 @@ def test_tasks_of_one_contact_take_turns_without_blocking_the_webhook(monkeypatc
             process_contact(other_id)
             assert OutboundMessage.objects.get().contact_id == other_id
 
-            second = in_thread(executor, contact_id)
-            wait_until_a_session_is_blocked()
+            second, second_session = in_thread(executor, contact_id)
+            wait_until_blocked(second_session, first_session)
         finally:
             release.set()
             connection.close()
@@ -234,10 +245,10 @@ def test_two_contacts_confirming_the_same_slot(monkeypatch, slots):
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         try:
-            first = in_thread(executor, winner)
+            first, first_session = in_thread(executor, winner)
             assert entered.wait(10)
-            second = in_thread(executor, loser)
-            wait_until_a_session_is_blocked()
+            second, second_session = in_thread(executor, loser)
+            wait_until_blocked(second_session, first_session)
         finally:
             release.set()
         first.result(timeout=20)
@@ -287,7 +298,7 @@ def test_error_at_any_statement_saves_nothing_and_counts_one_attempt(slots):
     before = Conversation.objects.values().get()
 
     def fail(run):
-        raise RuntimeError("marked detail")
+        raise DatabaseError("marked detail")
 
     for position in interrupt_at_each_statement(contact_id, fail):
         assert_nothing_saved(before)
@@ -303,10 +314,8 @@ def test_error_at_any_statement_saves_nothing_and_counts_one_attempt(slots):
 def test_connection_lost_after_any_statement_saves_nothing_and_counts_nothing(slots, caplog):
     contact_id = waiting_confirmation(PHONE, slots[0], "token")
     before = Conversation.objects.values().get()
-    params = connection.get_connection_params()
-    login = {key: params[key] for key in ("dbname", "user", "password", "host", "port")}
 
-    with psycopg.connect(**login, autocommit=True) as admin:
+    with admin_session() as admin:
 
         def disconnect(run):
             result = run()
@@ -314,7 +323,7 @@ def test_connection_lost_after_any_statement_saves_nothing_and_counts_nothing(sl
             admin.execute("SELECT pg_terminate_backend(%s, 5000)", [pid])
             return result
 
-        # The last position is the final update, so there the commit itself fails.
+        # The last position releases the savepoint, so there the commit itself fails.
         for position in interrupt_at_each_statement(contact_id, disconnect):
             assert_nothing_saved(before)
             assert InboundMessage.objects.get().attempts == 0, position
@@ -379,18 +388,124 @@ def test_fifth_failure_gives_up_and_continues_with_the_next_message(monkeypatch,
         assert secret not in caplog.text
 
 
+@pytest.mark.django_db(transaction=True)
+def test_fifth_failure_is_saved_before_another_task_of_the_contact_runs(monkeypatch):
+    (contact_id,) = save(reply("wamid.1", "choice"), text("wamid.2"))
+    InboundMessage.objects.filter(message_id="wamid.1").update(attempts=4)
+    decide, record = processing.decide_conversation, processing._record_failure
+    failures = iter([ValueError()])
+    undone, release = Event(), Event()
+
+    def fail_once(*args, **kwargs):
+        for error in failures:
+            raise error
+        return decide(*args, **kwargs)
+
+    def pause_before_recording(*args):
+        undone.set()
+        assert release.wait(20)
+        return record(*args)
+
+    monkeypatch.setattr(processing, "decide_conversation", fail_once)
+    monkeypatch.setattr(processing, "_record_failure", pause_before_recording)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            first, first_session = in_thread(executor, contact_id)
+            assert undone.wait(10)
+            second, second_session = in_thread(executor, contact_id)
+            wait_until_blocked(second_session, first_session)
+        finally:
+            release.set()
+        first.result(timeout=20)
+        second.result(timeout=20)
+
+    rows = InboundMessage.objects.order_by("received_at").values_list("status", "attempts")
+    assert list(rows) == [("failed", 5), ("processed", 0)]
+    assert OutboundMessage.objects.count() == 1
+
+
+def end_idle_session(cursor):
+    cursor.execute("SET LOCAL idle_in_transaction_session_timeout = '10ms'")
+    wait_until(
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = %s)",
+        [connection.connection.info.backend_pid],
+    )
+    cursor.execute("SELECT 1")
+
+
+def run_out_of_memory(cursor):
+    cursor.execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '53200'; END $$")
+
+
+def exceed_statement_timeout(cursor):
+    cursor.execute("SET LOCAL statement_timeout = '10ms'")
+    cursor.execute("SELECT pg_sleep(5)")
+
+
+def lose_a_deadlock(cursor):
+    cursor.execute("SET LOCAL deadlock_timeout = '10ms'")
+    cursor.execute("SELECT pg_advisory_xact_lock(2)")
+    with admin_session() as other, ThreadPoolExecutor(max_workers=1) as executor:
+        # Only the session that checks for deadlocks is cancelled, so the other must not check.
+        other.execute("SET deadlock_timeout = '1min'")
+        other.execute("SELECT pg_advisory_lock(1)")
+        executor.submit(other.execute, "SELECT pg_advisory_lock(2)")
+        wait_until_blocked(other.info.backend_pid, connection.connection.info.backend_pid)
+        try:
+            cursor.execute("SELECT pg_advisory_xact_lock(1)")
+        finally:
+            other.cancel_safe()
+
+
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
-    ("cause", "unavailable"),
+    ("fail", "sqlstate", "attempts"),
     [
-        (psycopg.OperationalError(), True),
-        (psycopg.errors.AdminShutdown(), True),
-        (psycopg.errors.TooManyConnections(), True),
-        (psycopg.errors.DeadlockDetected(), False),
-        (psycopg.errors.QueryCanceled(), False),
+        (end_idle_session, "25P03", 0),
+        (run_out_of_memory, "53200", 0),
+        (exceed_statement_timeout, "57014", 1),
+        (lose_a_deadlock, "40P01", 1),
     ],
 )
-def test_only_an_outage_is_not_counted_as_an_attempt(cause, unavailable):
-    error = OperationalError()
-    error.__cause__ = cause
+def test_only_failures_of_the_database_itself_are_not_counted(
+    monkeypatch, fail, sqlstate, attempts
+):
+    (contact_id,) = save(text("wamid.1"))
+    seen = []
 
-    assert processing._database_is_unavailable(error) is unavailable
+    def fail_in_the_database(*_, **__):
+        try:
+            with connection.cursor() as cursor:
+                fail(cursor)
+        except DatabaseError as error:
+            seen.append(error.__cause__.sqlstate)
+            raise
+
+    monkeypatch.setattr(processing, "decide_conversation", fail_in_the_database)
+
+    process_contact(contact_id)
+
+    assert seen == [sqlstate]
+    assert InboundMessage.objects.values_list("status", "attempts").get() == ("pending", attempts)
+    assert not OutboundMessage.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deferred_foreign_key_refusal_counts_as_an_attempt(monkeypatch):
+    (contact_id,) = save(text("wamid.1"))
+    decide = processing.decide_conversation
+
+    def decide_and_break_a_reference(*args, **kwargs):
+        # PostgreSQL would only refuse this row at the commit.
+        Conversation.objects.create(
+            contact_id=0, step="confirming", token="token", expires_at=timezone.now()
+        )
+        return decide(*args, **kwargs)
+
+    monkeypatch.setattr(processing, "decide_conversation", decide_and_break_a_reference)
+
+    process_contact(contact_id)
+
+    assert InboundMessage.objects.values_list("status", "attempts").get() == ("pending", 1)
+    assert not OutboundMessage.objects.exists()

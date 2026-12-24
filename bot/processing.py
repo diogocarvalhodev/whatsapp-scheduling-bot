@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import Error as DatabaseFailure
-from django.db import InterfaceError, OperationalError, transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from bot.booking import available_slots, reserve_slot
@@ -76,30 +76,29 @@ def sweep_inbound() -> None:
 
 def _process_next(contact_id: int) -> bool:
     """Process one message and tell whether to look for the next one."""
-    message: InboundMessage | None = None
-    try:
-        with transaction.atomic():
-            contact = _lock_contact(contact_id)
-            if contact is None:
-                return False
-            message = (
-                InboundMessage.objects.filter(contact=contact, status=InboundStatus.PENDING)
-                .order_by("received_at", "id")
-                .first()
-            )
-            if message is None:
-                return False
-            _apply(contact, message, now=timezone.now())
-    except Exception as error:
-        if message is None or _database_is_unavailable(error):
-            raise
-        return _record_failure(contact_id, message.pk, error)
+    with transaction.atomic():
+        # A plain FOR UPDATE would block the webhook, whose new messages reference this row.
+        contact = Contact.objects.select_for_update(no_key=True).filter(pk=contact_id).first()
+        message = (
+            InboundMessage.objects.filter(contact_id=contact_id, status=InboundStatus.PENDING)
+            .order_by("received_at", "id")
+            .first()
+        )
+        if contact is None or message is None:
+            return False
+        try:
+            # A savepoint: undoing the effects keeps the contact locked until the failure is saved.
+            with transaction.atomic():
+                _apply(contact, message, now=timezone.now())
+                # Foreign keys are deferred; check them here, where a refusal is still counted.
+                connection.check_constraints()
+        except Exception as error:
+            # Class 53 is lack of server resources, not the message's fault. A lost session needs
+            # no check: saving the failure fails too, and nothing is counted.
+            if (getattr(error.__cause__, "sqlstate", None) or "").startswith("53"):
+                raise
+            return _record_failure(message, error)
     return True
-
-
-def _lock_contact(contact_id: int) -> Contact | None:
-    # A plain FOR UPDATE would block the webhook, whose new messages reference this row.
-    return Contact.objects.select_for_update(no_key=True).filter(pk=contact_id).first()
 
 
 def _apply(contact: Contact, message: InboundMessage, *, now: datetime) -> None:
@@ -194,38 +193,22 @@ def _save_conversation(contact: Contact, decision: ConversationDecision) -> None
     )
 
 
-def _record_failure(contact_id: int, message_id: int, error: Exception) -> bool:
-    """Count the attempt after the rollback; on the last one, let the next message through."""
-    with transaction.atomic():
-        _lock_contact(contact_id)
-        message = InboundMessage.objects.filter(pk=message_id, status=InboundStatus.PENDING).first()
-        if message is None:
-            # Another task processed it between the rollback and this lock.
-            return True
-        message.attempts += 1
-        gave_up = message.attempts >= MAX_ATTEMPTS
-        if gave_up:
-            message.status = InboundStatus.FAILED
-            message.error = InboundError.PROCESSING_FAILED
-        message.save(update_fields=["attempts", "status", "error"])
+def _record_failure(message: InboundMessage, error: Exception) -> bool:
+    """Count the attempt; on the last one, let the next message through."""
+    attempts = message.attempts + 1
+    gave_up = attempts >= MAX_ATTEMPTS
+    # Not message.save(): the instance may still carry values from the undone effects.
+    InboundMessage.objects.filter(pk=message.pk).update(
+        attempts=attempts,
+        status=InboundStatus.FAILED if gave_up else InboundStatus.PENDING,
+        error=InboundError.PROCESSING_FAILED if gave_up else "",
+    )
     logger.error(
         "inbound_failed code=%s message=%d attempt=%d type=%s",
         InboundError.PROCESSING_FAILED.value,
-        message_id,
-        message.attempts,
+        message.pk,
+        attempts,
         type(error).__name__,
     )
     # Before the last attempt the task stops, so later messages cannot overtake this one.
     return gave_up
-
-
-def _database_is_unavailable(error: Exception) -> bool:
-    """Tell an outage from an error caused by the message, such as a refused row."""
-    if isinstance(error, InterfaceError):
-        return True
-    if not isinstance(error, OperationalError):
-        return False
-    # Without a code, the server did not answer. Classes: 08 is connection, 53 is lack of
-    # resources and 57P is shutdown or startup.
-    sqlstate = getattr(error.__cause__, "sqlstate", None)
-    return sqlstate is None or sqlstate.startswith(("08", "53", "57P"))
