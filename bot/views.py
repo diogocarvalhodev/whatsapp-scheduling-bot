@@ -87,13 +87,35 @@ def _verify_subscription(request: HttpRequest) -> HttpResponse:
     return HttpResponse(challenge, content_type="text/plain; charset=utf-8")
 
 
+def _read_body(request: HttpRequest) -> bytes:
+    limit = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+    length = request.META.get("CONTENT_LENGTH", "")
+    if length and not (length.isascii() and length.isdecimal()):
+        raise ValueError("invalid Content-Length")
+    if length or not request.META.get("wsgi.input_terminated"):
+        # Django compares Content-Length with the limit before reading.
+        return request.body
+
+    # Chunked: without Content-Length, Django would see an empty body.
+    body = bytearray()
+    while len(body) <= limit:
+        try:
+            piece = request.META["wsgi.input"].read(limit + 1 - len(body))
+        except Exception as error:
+            # Malformed chunks raise exceptions specific to each WSGI server.
+            raise UnreadablePostError("unreadable chunked body") from error
+        if not piece:
+            return bytes(body)
+        body += piece
+    raise RequestDataTooBig("chunked body above the limit")
+
+
 def _receive_events(request: HttpRequest) -> HttpResponse:
     try:
-        # Django compares Content-Length with DATA_UPLOAD_MAX_MEMORY_SIZE before reading.
-        body = request.body
+        body = _read_body(request)
     except RequestDataTooBig:
         return HttpResponse(status=413)
-    except UnreadablePostError:
+    except (UnreadablePostError, ValueError):
         return HttpResponse(status=400)
 
     signature = request.headers.get("X-Hub-Signature-256", "")

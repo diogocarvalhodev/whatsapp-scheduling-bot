@@ -1,8 +1,10 @@
+import io
 import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from wsgiref.util import setup_testing_defaults
 
 import pytest
 from django.db import InterfaceError, OperationalError, connection, transaction
@@ -11,6 +13,7 @@ from django.test import Client
 from bot.inbox import save_messages
 from bot.models import Contact, InboundMessage
 from bot.payload import parse_webhook
+from config.wsgi import application
 from tests.meta_payload import (
     APP_SECRET,
     OTHER_PHONE,
@@ -32,6 +35,21 @@ def account(settings):
     settings.WHATSAPP_APP_SECRET = APP_SECRET
     settings.WHATSAPP_VERIFY_TOKEN = VERIFY_TOKEN
     settings.WHATSAPP_PHONE_NUMBER_ID = PHONE_NUMBER_ID
+
+
+def wsgi_post(stream, signature="", **environ):
+    """Call the WSGI application as a server would, without the test client's own handling."""
+    environ |= {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/webhook",
+        "HTTP_X_HUB_SIGNATURE_256": signature,
+        "wsgi.input": stream,
+    }
+    setup_testing_defaults(environ)
+    statuses = []
+    response = application(environ, lambda status, headers: statuses.append(status))
+    response.close()
+    return int(statuses[0].split()[0])
 
 
 def post(body, signature=None, client=None):
@@ -131,6 +149,45 @@ def test_interrupted_body_is_a_bad_request(client):
 def test_body_at_the_limit_is_accepted():
     assert post(encode(text("wamid.1")).ljust(MAX_BODY)).status_code == 200
     assert InboundMessage.objects.count() == 1
+
+
+class Trickle(io.BytesIO):
+    """Return less than requested, as a stream may do."""
+
+    def read(self, size=-1):
+        assert size >= 0, "unbounded read"
+        return super().read(min(size, 1_000_000))
+
+
+# The real application closes connections between requests, so a test transaction would break.
+@pytest.mark.django_db(transaction=True)
+def test_chunked_body_is_read_up_to_the_limit():
+    body = encode(text("wamid.1")).ljust(MAX_BODY)
+    chunked = {"wsgi.input_terminated": True}
+
+    assert wsgi_post(Trickle(body), sign(body), **chunked) == 200
+    assert InboundMessage.objects.count() == 1
+
+    endless = Trickle(body + b" " * 1_000_000)
+    assert wsgi_post(endless, sign(body), **chunked) == 413
+    assert endless.tell() == MAX_BODY + 1
+
+
+def test_malformed_chunk_is_a_bad_request():
+    class Malformed:
+        def read(self, *_):
+            raise Exception("server-specific error")
+
+        readline = read
+
+    assert wsgi_post(Malformed(), **{"wsgi.input_terminated": True}) == 400
+
+
+@pytest.mark.parametrize("length", ["abc", "-1", "1.5", "٣", "9" * 5_000])
+def test_invalid_content_length_is_a_bad_request(length):
+    body = encode(text("wamid.1"))
+
+    assert wsgi_post(io.BytesIO(body), sign(body), CONTENT_LENGTH=length) == 400
 
 
 def test_unusable_content_is_acknowledged_with_a_code(caplog):
