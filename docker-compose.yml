@@ -83,5 +83,20 @@ services:
       timeout: 8s
       retries: 6
       start_period: 10s
+  # Run a single beat; an extra one would only repeat harmless sweeps.
+  beat:
+    <<: *app
+    command:
+      - celery
+      - --app
+      - config
+      - beat
+      - --loglevel
+      - INFO
+      - --schedule
+      - /tmp/celerybeat-schedule
+    depends_on:
+      redis:
+        condition: service_healthy
 volumes:
   postgres_data:
