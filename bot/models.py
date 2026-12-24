@@ -27,7 +27,7 @@ class Slot(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["resource", "starts_at"], name="slot_resource_start_uq"
+                fields=["starts_at", "resource"], name="slot_resource_start_uq"
             ),
             models.CheckConstraint(
                 # PostgreSQL returns exact epoch seconds, including fractional seconds.
@@ -90,6 +90,10 @@ class InboundMessage(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(kind__in=InboundKind.values), name="inbound_kind_valid"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(kind=InboundKind.SELECTION) | models.Q(selection_id=""),
+                name="inbound_selection_id_matches_kind",
             ),
             models.CheckConstraint(
                 condition=models.Q(status__in=InboundStatus.values), name="inbound_status_valid"
@@ -170,6 +174,16 @@ class OutboundMessage(models.Model):
             models.CheckConstraint(
                 condition=models.Q(error__in=["", *OutboundError.values]),
                 name="outbound_error_valid",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(status=OutboundStatus.SENDING)
+                | models.Q(claim_token__isnull=False, lease_until__isnull=False),
+                name="outbound_sending_requires_claim",
+            ),
+            models.UniqueConstraint(
+                fields=["contact"],
+                condition=models.Q(status=OutboundStatus.SENDING),
+                name="outbound_one_sending_per_contact",
             ),
         ]
         indexes = [

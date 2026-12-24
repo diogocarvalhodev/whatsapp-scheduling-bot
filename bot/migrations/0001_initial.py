@@ -80,7 +80,7 @@ class Migration(migrations.Migration):
             ],
             options={
                 'indexes': [models.Index(condition=models.Q(('status', 'pending')), fields=['contact', 'received_at', 'id'], name='inbound_pending_contact_idx')],
-                'constraints': [models.CheckConstraint(condition=models.Q(('kind__in', ['text', 'selection', 'unsupported'])), name='inbound_kind_valid'), models.CheckConstraint(condition=models.Q(('status__in', ['pending', 'processed', 'failed'])), name='inbound_status_valid'), models.CheckConstraint(condition=models.Q(('error__in', ['', 'processing_failed'])), name='inbound_error_valid')],
+                'constraints': [models.CheckConstraint(condition=models.Q(('kind__in', ['text', 'selection', 'unsupported'])), name='inbound_kind_valid'), models.CheckConstraint(condition=models.Q(('kind', 'selection'), ('selection_id', ''), _connector='OR'), name='inbound_selection_id_matches_kind'), models.CheckConstraint(condition=models.Q(('status__in', ['pending', 'processed', 'failed'])), name='inbound_status_valid'), models.CheckConstraint(condition=models.Q(('error__in', ['', 'processing_failed'])), name='inbound_error_valid')],
             },
         ),
         migrations.CreateModel(
@@ -100,12 +100,12 @@ class Migration(migrations.Migration):
             ],
             options={
                 'indexes': [models.Index(condition=models.Q(('status', 'pending')), fields=['contact', 'id'], name='outbound_pending_contact_idx')],
-                'constraints': [models.CheckConstraint(condition=models.Q(('status__in', ['pending', 'sending', 'sent', 'uncertain', 'failed'])), name='outbound_status_valid'), models.CheckConstraint(condition=models.Q(('error__in', ['', 'rate_limited', 'connection_not_opened', 'provider_rejected', 'provider_unavailable', 'send_timeout', 'connection_lost', 'invalid_provider_response', 'lease_expired'])), name='outbound_error_valid')],
+                'constraints': [models.CheckConstraint(condition=models.Q(('status__in', ['pending', 'sending', 'sent', 'uncertain', 'failed'])), name='outbound_status_valid'), models.CheckConstraint(condition=models.Q(('error__in', ['', 'rate_limited', 'connection_not_opened', 'provider_rejected', 'provider_unavailable', 'send_timeout', 'connection_lost', 'invalid_provider_response', 'lease_expired'])), name='outbound_error_valid'), models.CheckConstraint(condition=models.Q(models.Q(('status', 'sending'), _negated=True), models.Q(('claim_token__isnull', False), ('lease_until__isnull', False)), _connector='OR'), name='outbound_sending_requires_claim'), models.UniqueConstraint(condition=models.Q(('status', 'sending')), fields=('contact',), name='outbound_one_sending_per_contact')],
             },
         ),
         migrations.AddConstraint(
             model_name='slot',
-            constraint=models.UniqueConstraint(fields=('resource', 'starts_at'), name='slot_resource_start_uq'),
+            constraint=models.UniqueConstraint(fields=('starts_at', 'resource'), name='slot_resource_start_uq'),
         ),
         migrations.AddConstraint(
             model_name='slot',
