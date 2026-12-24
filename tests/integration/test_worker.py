@@ -25,9 +25,10 @@ def run_worker(log: Path) -> None:
     command += ["--pool", pool, "--concurrency", "1", "--queues", queue]
     command += ["--loglevel", "INFO", "--logfile", str(log)]
     command += ["--without-gossip", "--without-mingle", "--without-heartbeat"]
-    worker = subprocess.Popen(
-        command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
+    # A file, not a pipe: startup errors are kept and the worker never blocks on a full buffer.
+    console = log.with_name("console.log")
+    with console.open("wb") as stream:
+        worker = subprocess.Popen(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
     try:
         task_id = ping.apply_async(queue=queue).id
         expected = f"Task bot.ping[{task_id}] succeeded"
@@ -37,7 +38,11 @@ def run_worker(log: Path) -> None:
             time.sleep(0.2)
             output = log.read_text(encoding="utf-8") if log.exists() else ""
 
-        assert expected in output, output[-3000:]
+        assert expected in output, (
+            f"worker exit code: {worker.poll()}\n"
+            f"console:\n{console.read_text(errors='replace')[-3000:]}\n"
+            f"log:\n{output[-3000:]}"
+        )
         assert "'pong'" in output
     finally:
         worker.terminate()
