@@ -142,3 +142,23 @@ paralelo. Uma tarefa repetida não encontra pendência e termina.
 
 **Limites conhecidos:** uma mensagem que derrube o processo do worker não soma tentativa. Se dois
 POSTs do mesmo contato terminarem fora de ordem, vale a ordem das mensagens já gravadas.
+
+## 9. Por que o envio não promete exatamente uma vez
+
+O worker grava `sending`, o token da tentativa e um lease de 30 segundos numa transação curta.
+Depois do commit, faz o POST com prazo total de até 10 segundos, limitado pelo tempo restante
+do lease, e desativa redirects e proxies do ambiente. Ao aplicar o resultado, trava o contato
+e a saída e consulta o relógio do Postgres.
+Se o token mudou ou o lease venceu, descarta o resultado. Uma saída pendente bloqueia as
+seguintes do mesmo contato até a próxima tentativa. `sent`, `failed` e `uncertain` liberam a fila.
+
+O serviço remoto pode aceitar o POST e a conexão cair antes de o worker receber o id. O worker
+também pode morrer antes de gravá-lo. Sem uma chave de idempotência documentada para esse envio,
+repetir nesses casos pode duplicar a resposta. A varredura marca leases vencidos como `uncertain`.
+O custo aceito é perder uma resposta em alguns casos. A reserva já confirmada continua valendo.
+
+O banco agenda nova tentativa após 429 ou falha de conexão antes de enviar o POST. As quatro
+esperas são de 10, 20, 40 e 80 segundos. Um `Retry-After` maior estende a espera até cinco minutos.
+Após a quinta tentativa a saída fica `failed`. A varredura publica os contatos cuja primeira
+saída pendente já pode ser enviada. Os erros do provedor viram códigos fixos. Para respostas
+2xx, o cliente aceita até 16 KiB e usa mais um byte para detectar excesso.
