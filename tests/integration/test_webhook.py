@@ -20,7 +20,9 @@ from tests.meta_payload import (
     PHONE,
     PHONE_NUMBER_ID,
     VERIFY_TOKEN,
+    change,
     encode,
+    envelope,
     reply,
     sign,
     text,
@@ -35,6 +37,15 @@ def account(settings):
     settings.WHATSAPP_APP_SECRET = APP_SECRET
     settings.WHATSAPP_VERIFY_TOKEN = VERIFY_TOKEN
     settings.WHATSAPP_PHONE_NUMBER_ID = PHONE_NUMBER_ID
+
+
+@pytest.fixture(autouse=True)
+def bot_logs(caplog):
+    # The application logger does not propagate to the root, where caplog listens.
+    logger = logging.getLogger("bot")
+    logger.addHandler(caplog.handler)
+    yield
+    logger.removeHandler(caplog.handler)
 
 
 def wsgi_post(stream, signature="", **environ):
@@ -191,8 +202,14 @@ def test_invalid_content_length_is_a_bad_request(length):
 
 
 def test_unusable_content_is_acknowledged_with_a_code(caplog):
+    receipt = json.dumps(envelope(change(statuses=[{"id": "wamid.1"}]))).encode()
+
     assert post(b"{").status_code == 200
-    assert "webhook_discarded code=invalid_json count=1" in caplog.text
+    assert post(receipt).status_code == 200
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "webhook_discarded code=invalid_json count=1"),
+        ("INFO", "webhook_discarded code=delivery_status count=1"),
+    ]
 
 
 @pytest.mark.django_db
@@ -285,7 +302,7 @@ def test_database_failure_returns_503_and_saves_nothing(caplog):
         # A real refusal, after the contacts were inserted. Its message quotes the whole row.
         cursor.execute(
             "ALTER TABLE bot_inboundmessage"
-            " ADD CONSTRAINT refuse_marked CHECK (message_id <> 'wamid.marked')"
+            " ADD CONSTRAINT test_refusal CHECK (message_id <> 'wamid.marked')"
         )
 
     response = post(encode(text("wamid.1", OTHER_PHONE), reply("wamid.marked", "marked-choice")))

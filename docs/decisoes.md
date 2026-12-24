@@ -53,7 +53,8 @@ sem gravar dados, pois a grade local solicitada não cabe na grade UTC.
 A Meta assina cada POST com HMAC-SHA256 e o segredo do app. A assinatura é calculada sobre os
 bytes recebidos, antes de ler o JSON: decodificar e gerar o JSON de novo poderia mudar espaços
 ou escapes e, com eles, o resultado. A comparação leva tempo constante. Assinatura ausente,
-malformada ou errada recebe 403. Um corpo que declara mais de 3 MB recebe 413 sem ser lido.
+malformada ou errada recebe 403. Um corpo que declara mais de 3 MB recebe 413 sem ser lido. Sem
+tamanho declarado (`chunked`), a leitura para um byte depois do limite.
 
 A requisição só grava as mensagens e responde 200 depois do commit. O processamento fica para
 depois, porque uma resposta lenta faria a Meta reenviar o evento.
@@ -69,5 +70,10 @@ depois, porque uma resposta lenta faria a Meta reenviar o evento.
 - **Privacidade:** o corpo e o texto não são gravados. Os logs não trazem telefone, texto,
   assinatura nem o id da mensagem, que pode conter o telefone codificado. O texto dos erros do
   banco também fica fora, pois pode citar a linha recusada.
+- **Logs dos servidores:** o PostgreSQL, por padrão, registra a linha e o comando recusados. O
+  Compose desliga isso com `log_error_verbosity=terse` e `log_min_error_statement=panic`. Fora
+  do Compose, essa configuração cabe a quem opera o banco. O token de verificação chega na URL,
+  por isso o `runserver` e o gunicorn não registram os acessos. Um proxy na frente precisa omitir
+  a query string.
 
 **Limite conhecido:** a Meta pode omitir o telefone. Essa mensagem é descartada com um código.

@@ -14,4 +14,5 @@ COPY bot ./bot
 
 USER appuser
 EXPOSE 8000
+# No access log: its lines would include the query string, with the verification token.
 CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000"]

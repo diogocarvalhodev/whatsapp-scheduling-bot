@@ -12,7 +12,7 @@ from django.views.decorators.http import require_GET, require_http_methods
 
 from bot.inbox import save_messages
 from bot.models import Booking
-from bot.payload import parse_webhook
+from bot.payload import DiscardCode, parse_webhook
 from bot.signature import is_valid_signature
 
 logger = logging.getLogger(__name__)
@@ -124,7 +124,9 @@ def _receive_events(request: HttpRequest) -> HttpResponse:
 
     parsed = parse_webhook(body, settings.WHATSAPP_PHONE_NUMBER_ID)
     for code, count in parsed.discarded.items():
-        logger.warning("webhook_discarded code=%s count=%d", code.value, count)
+        # Delivery receipts are routine; anything else deserves attention.
+        level = logging.INFO if code is DiscardCode.DELIVERY_STATUS else logging.WARNING
+        logger.log(level, "webhook_discarded code=%s count=%d", code.value, count)
     try:
         save_messages(parsed.messages, received_at=timezone.now())
     except DatabaseFailure as error:

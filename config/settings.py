@@ -32,6 +32,24 @@ WSGI_APPLICATION = "config.wsgi.application"
 DATABASES = {"default": postgres_database("DATABASE_URL")}
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# Merged with Django's own defaults.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"plain": {"format": "%(levelname)s %(name)s %(message)s"}},
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "formatter": "plain"},
+        "null": {"class": "logging.NullHandler"},
+    },
+    "loggers": {
+        "bot": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        # SQL parameters are logged at DEBUG and may hold personal data.
+        "django.db.backends": {"level": "INFO"},
+        # Access lines carry the query string, where Meta sends the verification token.
+        "django.server": {"handlers": ["null"], "propagate": False},
+    },
+}
+
 USE_TZ = True
 TIME_ZONE = "UTC"
 try:

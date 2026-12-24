@@ -15,6 +15,13 @@ x-app: &app
 services:
   db:
     image: postgres:17
+    # By default the log quotes refused rows and statements, which may hold personal data.
+    command:
+      - postgres
+      - -c
+      - log_error_verbosity=terse
+      - -c
+      - log_min_error_statement=panic
     environment:
       POSTGRES_DB: scheduling
       POSTGRES_USER: demo
@@ -41,6 +48,7 @@ services:
       retries: 15
   web:
     <<: *app
+    # No access log: its lines would include the query string, with the verification token.
     command:
       - sh
       - -c
